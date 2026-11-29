@@ -1,12 +1,16 @@
 """FastAPI 应用入口。"""
 
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.chat import router as chat_router
-from app.config import Settings, get_settings
+from app.api.skills import router as skills_router
+from app.config import PROJECT_ROOT, Settings, get_settings
+from app.skills.registry import SkillRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -23,7 +27,16 @@ def configure_logging() -> None:
 def create_app(settings: Settings | None = None) -> FastAPI:
     configure_logging()
     settings = settings or get_settings()
-    app = FastAPI(title="skill_management API", version="0.1.0")
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        # 启动时扫描一次 skill，之后只在 /reload 时重新扫描
+        registry = SkillRegistry(settings.skill_sources, PROJECT_ROOT)
+        await registry.load()
+        app.state.skill_registry = registry
+        yield
+
+    app = FastAPI(title="skill_management API", version="0.1.0", lifespan=lifespan)
     # 开发时前端跑在 Vite 的端口上，通过代理访问 /api；这里放行是为了直接跨域调用也能用
     app.add_middleware(
         CORSMiddleware,
@@ -32,6 +45,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_headers=["*"],
     )
     app.include_router(chat_router)
+    app.include_router(skills_router)
 
     # 配置只在启动时读取一次，修改 backend/.env 之后需要重启后端
     logger.info(

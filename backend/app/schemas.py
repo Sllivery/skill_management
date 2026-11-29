@@ -1,8 +1,11 @@
-"""接口的请求模型。"""
+"""接口的请求和响应模型。"""
 
+from datetime import datetime
 from enum import StrEnum
 
 from pydantic import BaseModel, Field, model_validator
+
+from app.skills.models import SkillLevel, SkillStatus
 
 
 class Role(StrEnum):
@@ -25,3 +28,35 @@ class ChatRequest(BaseModel):
         if self.messages[-1].role is not Role.USER:
             raise ValueError("最后一条消息必须是 user")
         return self
+
+
+class SkillOut(BaseModel):
+    """GET /api/skills 里的一条记录。正文不下发，agent 通过工具按需读取。"""
+
+    name: str
+    # 校验失败的 skill 没有可用的描述
+    description: str | None
+    level: SkillLevel
+    source_dir: str
+    status: SkillStatus
+    # 被哪个级别的同名 skill 覆盖
+    overridden_by: SkillLevel | None
+    # 覆盖了哪些级别的同名 skill
+    overrides: list[SkillLevel]
+    files: list[str]
+    error: str | None
+
+
+class SkillsSummary(BaseModel):
+    ready: int
+    shadowed: int
+    error: int
+
+
+class SkillsResponse(BaseModel):
+    loaded_at: datetime
+    summary: SkillsSummary
+    # 需要提醒但不影响加载的情况，例如同一级别下有同名的 skill
+    warnings: list[str]
+    # 包含全部状态的 skill，按已加载、已覆盖、加载失败排列
+    skills: list[SkillOut]

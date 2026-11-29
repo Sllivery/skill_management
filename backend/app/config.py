@@ -4,9 +4,27 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
+from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.skills.models import SkillLevel
+
 BACKEND_DIR = Path(__file__).resolve().parent.parent
+PROJECT_ROOT = BACKEND_DIR.parent
+
+# 默认的 skill 来源：项目根目录下的 skills/ 按级别分成三个目录
+DEFAULT_SKILL_SOURCES = [
+    {"level": "company", "path": "skills/company"},
+    {"level": "team", "path": "skills/team"},
+    {"level": "personal", "path": "skills/personal"},
+]
+
+
+class SkillSource(BaseModel):
+    """一个 skill 来源目录和它的级别。相对路径相对于项目根目录。"""
+
+    level: SkillLevel
+    path: str
 
 
 class Settings(BaseSettings):
@@ -19,7 +37,8 @@ class Settings(BaseSettings):
     glm_api_key: str = ""
     glm_base_url: str = "https://open.bigmodel.cn/api/paas/v4"
     glm_model: str = "glm-5.4"
-    # "default" 表示不发送 thinking 参数，由模型服务决定
+    # "default" 表示不发送 thinking 参数，由模型服务决定。
+    # 注意 glm-5.3 系列始终思考，不支持 disabled
     glm_thinking: Literal["default", "enabled", "disabled"] = "enabled"
     # 模型输出的 token 数上限；设为空则不发送该参数
     glm_max_tokens: int | None = 65536
@@ -28,6 +47,11 @@ class Settings(BaseSettings):
     # 每次请求最多携带多少条历史消息，避免上下文无限增长
     max_history_messages: int = 20
     cors_origins: list[str] = ["http://localhost:5173", "http://127.0.0.1:5173"]
+    # skill 来源目录。环境变量 SKILL_SOURCES 用 JSON 数组覆盖，例如
+    # SKILL_SOURCES='[{"level":"team","path":"/shared/skills"}]'
+    skill_sources: list[SkillSource] = Field(
+        default_factory=lambda: [SkillSource(**source) for source in DEFAULT_SKILL_SOURCES],
+    )
 
     @property
     def api_key_configured(self) -> bool:

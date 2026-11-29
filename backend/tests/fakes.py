@@ -4,8 +4,30 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
+
 from app.agent.client import LlmEvent
 from app.config import Settings
+
+
+class IsolatedSettings(Settings):
+    """只从构造参数和字段默认值取配置的 Settings。
+
+    测试不应该受开发者本机的 backend/.env 和环境变量影响。
+    """
+
+    model_config = SettingsConfigDict(env_file=None)
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        return (init_settings,)
 
 
 class FakeClient:
@@ -24,8 +46,7 @@ class FakeClient:
 
 
 def make_settings(**overrides) -> Settings:
-    # 显式传入的值优先级最高，这样测试不受本机 .env 和环境变量影响
-    return Settings(**{"glm_api_key": "test-key", **overrides})
+    return IsolatedSettings(**{"glm_api_key": "test-key", **overrides})
 
 
 def collect(agen: AsyncIterator) -> list:

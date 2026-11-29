@@ -148,19 +148,23 @@ description: 设计 REST 接口时使用。给出接口命名、分页、错误�
 
 ### 4.2 校验规则（格式不对 → 不加载 + 报错）
 
-按顺序检查，遇到第一条失败即停止：
+按顺序检查，遇到第一条失败即停止。报错里的行号是文件里的行号：
 
 | # | 规则 | 报错示例 |
 | --- | --- | --- |
-| 1 | 文件可按 UTF-8 读取 | 文件不是 UTF-8 编码 |
-| 2 | 首行为 `---`，且后面有闭合的 `---` | 缺少 frontmatter 结束标记 `---` |
-| 3 | frontmatter 是合法 YAML，且为键值映射 | YAML 解析失败：第 2 行 未能找到预期的键 |
-| 4 | `name` 存在 | 缺少必填字段 `name` |
-| 5 | `name` 为 1–64 位，仅小写字母、数字、连字符，首尾为字母或数字 | `name` 不合法：仅允许小写字母、数字、连字符 |
-| 6 | `name` 与所在目录名一致 | `name`（foo）与目录名（bar）不一致 |
-| 7 | `description` 存在、为非空字符串 | 缺少必填字段 `description` |
-| 8 | `description` 不超过 1024 字符 | `description` 超过 1024 字符 |
-| 9 | 其它字段（`license`、`metadata`、`allowed-tools` 等）忽略 | — |
+| 1 | 文件名必须是 `SKILL.md`，区分大小写 | 文件名必须是 `SKILL.md`（区分大小写），现在是 `skill.md` |
+| 2 | 文件可按 UTF-8 读取 | 文件不是 UTF-8 编码 |
+| 3 | 首行为 `---`，且后面有闭合的 `---` | frontmatter 没有闭合：缺少结束标记 `---` |
+| 4 | frontmatter 非空、是合法 YAML，且为键值映射 | YAML 解析失败：第 3 行第 20 列，mapping values are not allowed here。可能是上一行的字段名后面缺少冒号，或者值里出现了「冒号加空格」；值里有冒号时请把整个值用引号括起来 |
+| 5 | `name` 存在 | 缺少必填字段 `name` |
+| 6 | `name` 是非空字符串 | `name` 必须是字符串，现在是 int 类型的 `123` |
+| 7 | `name` 为 1–64 位，仅小写字母、数字、连字符，连字符不在首尾、也不连续 | `name` 不合法：只能使用小写字母、数字和连字符，长度不超过 64，连字符不能出现在开头、结尾或连续出现 |
+| 8 | `name` 与所在目录名一致 | `name`（foo）与所在目录名（bar）不一致 |
+| 9 | `description` 存在且是非空字符串 | 缺少必填字段 `description` |
+| 10 | `description` 不超过 1024 字符 | `description` 超过 1024 个字符（现在有 1100 个） |
+| 11 | 其它字段（`license`、`metadata`、`allowed-tools` 等）忽略 | — |
+
+PyYAML 的报错原文是英文，常见的几种在报错里补了一句中文说明。字段"不存在"和"存在但为空"是两条不同的提示。
 
 校验失败的 skill 不进入索引，也不能被 `load_skill` 加载；错误会出现在侧边栏的"加载失败"分组和 `/reload` 的结果里。
 
@@ -248,7 +252,7 @@ backend/
 | `MAX_TOOL_ROUNDS` | 单轮对话最多的工具调用轮数 | `8` |
 | `MAX_HISTORY_MESSAGES` | 随请求携带的历史消息条数上限 | `20` |
 
-其中 `SKILL_*`、`TOOL_RESULT_MAX_CHARS`、`MAX_TOOL_ROUNDS` 随 Skill 功能实现，目前后端还不读取。
+其中 `TOOL_RESULT_MAX_CHARS`、`MAX_TOOL_ROUNDS`、`SKILL_INDEX_*`、`SKILL_FILE_MAX_BYTES` 随后续 Skill 功能实现，目前后端还不读取。
 
 ### 5.2 GLM 接入与 Agent 对话（B1）
 
@@ -308,9 +312,13 @@ scan(sources)            → [候选文件]
 parse_and_validate(file) → Skill 或 SkillError
 ```
 
-- 启动时扫描一次，之后只在 `/reload` 时重新扫描。
-- 扫描在线程池中执行，不阻塞事件循环；完成后生成新的快照并原子替换。
+- 启动时扫描一次，之后只在 `/reload` 时重新扫描（`/reload` 随 B6 实现）。
+- 扫描在线程池中执行，不阻塞事件循环；完成后生成新的快照并整体替换，读取方不会看到扫描到一半的状态。
 - 启动时没有任何可用 skill 也不报错退出，只是侧边栏为空或显示错误。
+- 一个文件只报告第一条不合格的规则，报错文字直接面向写 skill 的人。
+- 来源目录不存在时记为一条来源级的失败记录，不影响其它来源。
+- 文件名写成 `skill.md` 这类大小写不对的情况会报错。macOS 不区分大小写，不单独处理的话这类文件会被静默忽略。
+- 扫描结果会打进日志：已加载、被覆盖、加载失败的个数，以及每条失败的文件路径和原因。
 
 ### 5.4 同名冲突与优先级（B3）
 
@@ -383,47 +391,58 @@ parse_and_validate(file) → Skill 或 SkillError
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/health` | 健康检查 |
-| GET | `/api/skills` | 全量 skill 列表（含已覆盖、失败）和索引统计 |
-| POST | `/api/skills/reload` | 重新扫描 |
+| GET | `/api/skills` | 全量 skill 列表（含已覆盖、失败）和告警；索引统计随 B4 加入 |
+| POST | `/api/skills/reload` | 重新扫描（B6） |
 | POST | `/api/chat` | 对话，SSE 流式返回 |
 
 **`GET /api/skills` 响应示例**
 
+`skills` 按已加载、已覆盖、加载失败排列，各组内按名字排序：
+
 ```json
 {
-  "loaded_at": "2026-11-29T10:30:00+08:00",
-  "summary": { "ready": 5, "shadowed": 2, "error": 2 },
-  "index": { "mode": "full", "tokens": 612, "budget": 8000 },
+  "loaded_at": "2026-11-29T12:32:13.123456",
+  "summary": { "ready": 8, "shadowed": 1, "error": 1 },
+  "warnings": [],
   "skills": [
     {
-      "name": "code-review",
-      "description": "审查代码中的缺陷与安全风险，输出结构化评审意见。",
+      "name": "short-drama-compliance",
+      "description": "剧本、剧名或宣传文案上线前做合规审查时使用。……",
       "level": "company",
-      "source_dir": "/abs/path/skills/company/code-review",
+      "source_dir": "/abs/path/skills/company/short-drama-compliance",
       "status": "ready",
       "overridden_by": null,
-      "overrides": ["team", "personal"],
-      "index_tokens": 38,
-      "body_tokens": 412,
+      "overrides": ["team"],
+      "files": ["references/platform-red-lines.md"],
+      "error": null
+    },
+    {
+      "name": "short-drama-compliance",
+      "description": "剧本交稿前做合规自查时使用。……",
+      "level": "team",
+      "source_dir": "/abs/path/skills/team/short-drama-compliance",
+      "status": "shadowed",
+      "overridden_by": "company",
+      "overrides": [],
       "files": [],
       "error": null
     },
     {
-      "name": "bad-yaml",
+      "name": "short-drama-shot-list",
       "description": null,
       "level": "personal",
-      "source_dir": "/abs/path/skills/personal/bad-yaml",
+      "source_dir": "/abs/path/skills/personal/short-drama-shot-list",
       "status": "error",
       "overridden_by": null,
       "overrides": [],
-      "index_tokens": 0,
-      "body_tokens": 0,
       "files": [],
-      "error": "YAML 解析失败：第 2 行 未能找到预期的键"
+      "error": "YAML 解析失败：第 3 行第 20 列，mapping values are not allowed here。……"
     }
   ]
 }
 ```
+
+`warnings` 是不影响加载的提醒，例如同一级别下有同名的 skill。顶层的 `index`（索引模式和 token 统计）以及每个 skill 的 `index_tokens`、`body_tokens` 随 B4 加入。
 
 **`POST /api/chat` 请求**
 
@@ -569,7 +588,7 @@ SSE 用 `fetch` + `ReadableStream` 读取（浏览器自带的 `EventSource` 只
 | 0 ✅ | 工程骨架：backend（FastAPI + `/api/health`）、frontend（Vite + Vue 3 + TS） | 前后端都能启动 |
 | 1 ✅ | B1（对话部分）：GLM 接入、SSE、错误映射。工具循环随第 5 步实现 | pytest 38 条；模拟上游的浏览器联调 |
 | 2 ✅ | F2（对话部分）：布局、对话区、流式渲染、停止、报错 | vitest 28 条；浏览器联调 41 项 |
-| 3 | B2 + B3：发现、校验、冲突，`GET /api/skills` | pytest |
+| 3 ✅ | B2 + B3：发现、校验、冲突，`GET /api/skills` | pytest 53 条；用仓库里的真实样例验证 |
 | 4 | B4：索引构建、token 估算、预算降级 | pytest；生成 200+ 个 skill 验证切换 |
 | 5 | B5：两个工具、路径防护、Agent 工具循环、`search_skills` | pytest（假客户端） |
 | 6 | B6：`POST /api/skills/reload` | pytest |

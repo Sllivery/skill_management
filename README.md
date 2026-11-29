@@ -2,7 +2,7 @@
 
 技能管理 Agent（面试笔试项目），前后端分离架构。后端扫描并管理项目中的 skill，把它们提供给 GLM 模型按需加载；前端提供 skill 侧边栏和模型对话框。
 
-> 当前进度：已完成前后端的对话功能（流式输出、多轮对话、停止生成、报错提示）。Skill 的发现、冲突处理、注入与热更新尚未实现。
+> 当前进度：已完成对话功能（流式输出、多轮对话、停止生成、报错提示），以及 Skill 的发现、校验和同名冲突处理（`GET /api/skills`）。尚未实现：Skill 注入到 prompt、`load_skill` 等工具、`/reload`、侧边栏里的 Skill 列表。
 
 | 层级 | 技术 | 版本要求 |
 | --- | --- | --- |
@@ -31,7 +31,13 @@ cp backend/.env.example backend/.env
 
 编辑 `backend/.env`，在 `GLM_API_KEY=` 后面填入 Key。模型、思考模式、接口地址等可选项见文件里的注释。
 
-默认使用 `glm-5.4` 并开启思考模式，回复上方可以展开查看思考过程；想要更快的响应，可以设置 `GLM_THINKING=disabled`。
+**修改 `.env` 之后要重启后端才生效**，配置只在启动时读取一次；启动日志的第一行会打印实际生效的模型。
+
+默认使用 `glm-5.4` 并开启思考模式，回复上方可以展开查看思考过程。三点说明：
+
+- 付费模型需要账户里有余额或资源包，否则会提示"模型服务账户额度不足"。
+- `glm-5.3` 系列始终思考，不支持关闭思考模式。其它模型想要更快的响应，可以设置 `GLM_THINKING=disabled`。
+- Skill 默认从项目根目录下的 `skills/company`、`skills/team`、`skills/personal` 三个目录加载，分别对应公司级、团队级、个人级。
 
 ### 1.3 启动后端
 
@@ -97,6 +103,7 @@ npm run build       # 生产构建
 | fastapi、uvicorn | Web 服务与 SSE 流式接口 |
 | pydantic-settings | 读取环境变量和 `.env` |
 | openai | 调用智谱的 OpenAI 兼容接口 |
+| pyyaml | 解析 `SKILL.md` 的 frontmatter |
 
 后端开发依赖，见 `backend/requirements-dev.txt`：pytest（测试）、httpx2（测试客户端和模拟 HTTP）。
 
@@ -109,3 +116,13 @@ npm run build       # 生产构建
 | vite、@vitejs/plugin-vue | 开发服务器与构建 |
 | typescript、vue-tsc | 类型检查 |
 | vitest | 单元测试 |
+
+## 3. 接口
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/health` | 健康检查，附带当前使用的模型和是否配置了 Key |
+| GET | `/api/skills` | 全量 skill 列表，包含已加载、被覆盖、加载失败三种，以及每条失败的原因 |
+| POST | `/api/chat` | 对话，以 SSE 流式返回回复 |
+
+交互式接口文档在 http://127.0.0.1:8000/docs 。
