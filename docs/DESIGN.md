@@ -1,0 +1,581 @@
+# skill_management 设计文档
+
+> 状态：**待确认** · 2026-11-29
+>
+> 本文是编码前的设计基线。确认后按第 11 节的顺序分功能点实现；实现中如有调整，同步更新本文与 [README](../README.md)。需要你拍板的项集中在第 12 节，每项都给了默认方案。
+
+## 1. 项目概述
+
+### 1.1 目标
+
+做一个能加载项目内 Skill 的 Agent 应用。后端发现、校验、管理 skill，并把 skill 提供给 GLM 模型；前端展示 skill 列表，并提供与模型的对话框。
+
+### 1.2 功能范围
+
+| 编号 | 端 | 功能点 |
+| --- | --- | --- |
+| B1 | 后端 | 通过 API Key 接入 GLM 大模型，支持对话 |
+| B2 | 后端 | Skill 发现：扫描工程目录下的 skill，解析 frontmatter；格式不对则不加载并报错 |
+| B3 | 后端 | Skill 冲突：同名 skill 按优先级决定加载哪一个（公司级 > 团队级 > 个人级） |
+| B4 | 后端 | Skill 注入：把所有 skill 的名字和描述注入 prompt，统计 token 占用；skill 超过 200 个时控制长度 |
+| B5 | 后端 | Skill 加载：`load_skill(name)` 返回正文；`read_skill_file(name, path)` 读取引用文件，防止路径穿越 |
+| B6 | 后端 | 热更新：`/reload` 命令重新加载项目 skill |
+| F1 | 前端 | 左侧边栏：skill 卡片列表，悬停展示来源目录、是否被覆盖、token 占用、加载状态 |
+| F2 | 前端 | 右侧对话区：与模型对话，每一轮展示加载了哪些 skill |
+| F3 | 前端 | `/reload` 命令入口 |
+
+### 1.3 术语
+
+| 术语 | 含义 |
+| --- | --- |
+| Skill | 一个目录，内含 `SKILL.md`（YAML frontmatter + Markdown 正文），可带引用文件。格式遵循 [Agent Skills 规范](https://agentskills.io/specification) |
+| 级别（level） | `company` / `team` / `personal`，由 skill 所在的来源目录决定 |
+| 索引（index） | 注入 system prompt 的"skill 名字 + 描述"清单 |
+| 正文（body） | `SKILL.md` 中 frontmatter 之后的 Markdown，agent 通过 `load_skill` 按需读取 |
+| 快照（snapshot） | 某一时刻全部 skill 的扫描结果；接口与对话都只读快照 |
+
+## 2. 整体架构
+
+```
+┌──────────────────────┐            ┌─────────────────────────────┐
+│ 前端 Vue 3 + Vite     │   HTTP     │ 后端 FastAPI                 │
+│  SkillSidebar        │ ─────────▶ │  /api/skills                 │
+│  ChatPanel           │ ◀───────── │  /api/chat (SSE 流式)        │
+└──────────────────────┘            │                             │
+                                    │  SkillRegistry ── 快照       │
+                                    │   Scanner    扫描目录         │
+                                    │   Parser     解析并校验       │
+                                    │   Resolver   同名优先级       │
+                                    │   Index      构建索引/算 token │
+                                    │                             │
+                                    │  AgentRunner ── 工具循环      │
+                                    │   Prompt     system prompt   │
+                                    │   Tools      load_skill      │
+                                    │              read_skill_file │
+                                    │              search_skills   │
+                                    └──────────────┬──────────────┘
+                                                   │ OpenAI 兼容接口
+                                    ┌──────────────▼──────────────┐
+                                    │ 智谱 GLM API                  │
+                                    └─────────────────────────────┘
+```
+
+一轮对话的流程：
+
+```
+前端                      后端                                GLM
+ │ POST /api/chat          │                                    │
+ │────────────────────────▶│ 取 skill 快照，构建 system prompt   │
+ │◀─ turn_start ──────────│                                    │
+ │                         │────────── 第 1 次请求 ─────────────▶│
+ │◀─ tool_call ───────────│                                    │
+ │                         │ 执行 load_skill("api-design")       │
+ │◀─ skill_loaded ────────│                                    │
+ │                         │────────── 第 2 次请求（带工具结果）─▶│
+ │◀─ delta … ─────────────│                                    │
+ │◀─ usage / turn_end ────│                                    │
+```
+
+1. 前端把完整对话历史发到 `POST /api/chat`。
+2. 后端读取当前 skill 快照，构建 system prompt（基础指令 + skill 索引）。
+3. 模型如果发起工具调用，后端执行工具（读取 skill 正文或文件），把结果回传给模型，循环直到模型给出最终回答。
+4. 全程用 SSE 向前端推送进度：工具调用、本轮加载的 skill、文本增量、token 用量。
+
+## 3. 技术选型
+
+| 项 | 选型 | 理由 |
+| --- | --- | --- |
+| 后端框架 | FastAPI + Uvicorn | 原生 async，SSE 流式返回简单，请求体自动校验，自带接口文档 |
+| LLM 接入 | `openai` SDK 指向智谱兼容地址 | 智谱接口兼容 OpenAI 格式（已核对官方文档），流式解析和工具调用拼接由 SDK 处理；通过 `LLMClient` 接口隔离，方便更换模型服务 |
+| Agent 循环 | 自实现轻量工具循环 | 逻辑只有十几行，便于控制 token 和事件流，不引入 LangChain 等框架 |
+| 配置 | pydantic-settings + `.env` | 环境变量与 `.env` 统一管理 |
+| YAML 解析 | PyYAML（`safe_load`） | 安全加载，不会实例化任意对象 |
+| 后端测试 | pytest + httpx | |
+| 前端 | Vue 3 + Vite + TypeScript + Pinia | Composition API + `<script setup>` |
+| 前端依赖 | markdown-it | 渲染模型回复；不引入 UI 组件库，样式自写 |
+| 包管理 | pip + requirements.txt；npm | 无需额外安装工具 |
+
+## 4. Skill 定义与数据模型
+
+### 4.1 目录与文件格式
+
+```
+skills/
+├── company/                  # 公司级
+│   ├── code-review/
+│   │   └── SKILL.md
+│   └── git-commit/
+│       └── SKILL.md
+├── team/                     # 团队级
+│   ├── code-review/          # 与公司级同名，会被覆盖
+│   │   └── SKILL.md
+│   └── api-design/
+│       ├── SKILL.md
+│       └── references/
+│           └── rest-conventions.md
+└── personal/                 # 个人级
+    └── …
+```
+
+`SKILL.md` 示例：
+
+````markdown
+---
+name: api-design
+description: 设计 REST 接口时使用。给出接口命名、分页、错误码的团队规范。
+---
+
+# API 设计规范
+
+…（正文。可引用同目录下的文件，例如 references/rest-conventions.md）
+````
+
+来源目录在配置里声明，每个来源绑定一个级别：
+
+```json
+[
+  { "level": "company",  "path": "skills/company" },
+  { "level": "team",     "path": "skills/team" },
+  { "level": "personal", "path": "skills/personal" }
+]
+```
+
+扫描规则：
+
+- 在每个来源目录下**递归**查找 `SKILL.md`，它所在的目录就是 skill 目录，因此支持嵌套的分类目录。
+- 跳过隐藏目录（`.` 开头）以及 `node_modules`、`__pycache__`；不跟随目录软链接，避免循环。
+- 某个来源目录不存在时记为一条来源级错误，不影响其它来源。
+
+### 4.2 校验规则（格式不对 → 不加载 + 报错）
+
+按顺序检查，遇到第一条失败即停止：
+
+| # | 规则 | 报错示例 |
+| --- | --- | --- |
+| 1 | 文件可按 UTF-8 读取 | 文件不是 UTF-8 编码 |
+| 2 | 首行为 `---`，且后面有闭合的 `---` | 缺少 frontmatter 结束标记 `---` |
+| 3 | frontmatter 是合法 YAML，且为键值映射 | YAML 解析失败：第 2 行 未能找到预期的键 |
+| 4 | `name` 存在 | 缺少必填字段 `name` |
+| 5 | `name` 为 1–64 位，仅小写字母、数字、连字符，首尾为字母或数字 | `name` 不合法：仅允许小写字母、数字、连字符 |
+| 6 | `name` 与所在目录名一致 | `name`（foo）与目录名（bar）不一致 |
+| 7 | `description` 存在、为非空字符串 | 缺少必填字段 `description` |
+| 8 | `description` 不超过 1024 字符 | `description` 超过 1024 字符 |
+| 9 | 其它字段（`license`、`metadata`、`allowed-tools` 等）忽略 | — |
+
+校验失败的 skill 不进入索引，也不能被 `load_skill` 加载；错误会出现在侧边栏的"加载失败"分组和 `/reload` 的结果里。
+
+### 4.3 状态
+
+| 状态 | 含义 | 进入索引 | 可被 `load_skill` | 侧边栏表现 |
+| --- | --- | --- | --- | --- |
+| `ready` | 校验通过，已加载 | 是 | 是 | 正常卡片，在"已加载"分组 |
+| `shadowed` | 被更高优先级（或同级先声明）的同名 skill 覆盖 | 否 | 否 | 置灰，在"已覆盖"分组 |
+| `error` | 校验失败 | 否 | 否 | 红色边框，在"加载失败"分组，显示报错 |
+
+另外，前端会把当前会话中正文被 agent 读过的 `ready` skill 标记为"正文已加载"。这是会话内的状态，由前端根据每一轮的记录推导，后端不保存会话。
+
+### 4.4 核心数据结构
+
+```python
+class Skill(BaseModel):
+    name: str
+    description: str
+    level: Literal["company", "team", "personal"]
+    source_dir: str                 # 绝对路径
+    body: str                       # 正文，只在后端使用，不下发前端
+    files: list[str]                # 引用文件的相对路径，不含 SKILL.md
+    status: Literal["ready", "shadowed", "error"]
+    overridden_by: str | None       # 被哪个级别覆盖
+    overrides: list[str]            # 覆盖了哪些级别
+    index_tokens: int               # 在索引中占用的 token
+    body_tokens: int                # 正文占用的 token
+    error: str | None
+    mtime: float
+
+class SkillSnapshot(BaseModel):
+    skills: dict[str, Skill]        # name → ready 的 skill
+    shadowed: list[Skill]
+    errors: list[SkillError]        # {path, level, message}
+    index: SkillIndex               # 索引文本、模式、token 数
+    loaded_at: datetime
+```
+
+## 5. 后端设计
+
+### 5.1 目录结构与配置
+
+```
+backend/
+├── app/
+│   ├── main.py                  # 入口；启动时加载 skill
+│   ├── config.py                # 配置项
+│   ├── schemas.py               # 请求/响应模型
+│   ├── api/
+│   │   ├── chat.py              # POST /api/chat（SSE）
+│   │   └── skills.py            # GET /api/skills、POST /api/skills/reload
+│   ├── skills/
+│   │   ├── models.py
+│   │   ├── frontmatter.py       # 解析与校验
+│   │   ├── scanner.py           # 目录扫描
+│   │   ├── registry.py          # 快照、冲突消解、reload
+│   │   ├── index.py             # 构建索引（三种模式）
+│   │   └── tokens.py            # token 估算
+│   └── agent/
+│       ├── client.py            # LLMClient 接口与 GLM 实现
+│       ├── prompt.py            # system prompt
+│       ├── tools.py             # 工具定义与执行
+│       └── runner.py            # Agent 循环，产生 SSE 事件
+├── tests/
+├── scripts/gen_demo_skills.py   # 生成 N 个演示 skill，验证 200+ 场景
+├── .env.example
+└── requirements.txt
+```
+
+| 环境变量 | 说明 | 默认值 |
+| --- | --- | --- |
+| `GLM_API_KEY` | 智谱 API Key，必填 | — |
+| `GLM_BASE_URL` | OpenAI 兼容接口地址；使用 Coding Plan 的 Key 时改为 `https://open.bigmodel.cn/api/coding/paas/v4` | `https://open.bigmodel.cn/api/paas/v4` |
+| `GLM_MODEL` | 模型 code | `glm-5.3` |
+| `SKILL_SOURCES` | 来源目录与级别（JSON 数组，见 4.1） | `skills/` 下 company / team / personal 三个目录 |
+| `SKILL_INDEX_TOKEN_BUDGET` | 索引 token 预算 | `8000` |
+| `SKILL_INDEX_DESC_MAX_CHARS` | 索引中单条 description 的最大字符数 | `200` |
+| `SKILL_FILE_MAX_BYTES` | `read_skill_file` 可读文件的大小上限 | `204800` |
+| `TOOL_RESULT_MAX_CHARS` | 单次工具返回内容的字符上限 | `20000` |
+| `MAX_TOOL_ROUNDS` | 单轮对话最多的工具调用轮数 | `8` |
+| `MAX_HISTORY_MESSAGES` | 随请求携带的历史消息条数上限 | `20` |
+
+### 5.2 GLM 接入与 Agent 对话（B1）
+
+调用方式：`openai` SDK 配置 `base_url`，`stream=True`。以下事实已于 2026-11-29 对照智谱官方文档核对，实现时会再用真实请求验证：
+
+- 接口为 `POST {base_url}/chat/completions`，Bearer 鉴权。
+- 流式响应默认在**最后一个数据块**返回 `usage`（`prompt_tokens`、`completion_tokens`）。
+- 工具使用 OpenAI 格式的 function 定义；响应里是 `tool_calls[{id, function: {name, arguments}}]`；结果以 `role: tool` + `tool_call_id` 回传。
+- 工具调用默认在流中一次性完整返回；实现时仍按 `index` 累加拼接，两种返回方式都兼容。
+- `finish_reason` 可能是 `sensitive`（内容安全拦截）、`network_error`、`model_context_window_exceeded`，要转成可读的错误。
+
+Agent 循环：
+
+```
+snapshot = registry.current()
+messages = [system_prompt(snapshot.index)] + history + [user_message]
+
+重复最多 MAX_TOOL_ROUNDS 次:
+    result = llm.chat(messages, tools)          # 文本增量边收边以 SSE 转发
+    若 result 有 tool_calls:
+        记录 assistant(tool_calls)
+        逐个执行工具；失败也返回结构化的错误给模型
+        追加 tool 消息
+        继续
+    否则:
+        得到最终回答，结束
+```
+
+会话保持无状态：前端保存并回传历史（只含 user / assistant 的文本）。工具调用的中间消息只在当轮使用，不进入历史。
+
+错误处理：
+
+| 情况 | 返回给前端的信息 |
+| --- | --- |
+| 未配置 `GLM_API_KEY` | 服务端未配置 GLM_API_KEY |
+| 401 | API Key 无效 |
+| 429 | 请求过于频繁或额度不足 |
+| `finish_reason = sensitive` | 内容触发安全审核，已被拦截 |
+| 超时、网络错误 | 模型服务暂时不可用，请稍后重试 |
+| 工具轮数达到上限 | 本轮工具调用次数过多，已停止 |
+
+### 5.3 Skill 发现与校验（B2）
+
+```
+scan(sources)            → [候选文件]
+parse_and_validate(file) → Skill 或 SkillError
+```
+
+- 启动时扫描一次，之后只在 `/reload` 时重新扫描。
+- 扫描在线程池中执行，不阻塞事件循环；完成后生成新的快照并原子替换。
+- 启动时没有任何可用 skill 也不报错退出，只是侧边栏为空或显示错误。
+
+### 5.4 同名冲突与优先级（B3）
+
+1. `name` 相同的 skill 只加载一个：**company > team > personal**。
+2. 胜出的标记为 `ready`，其余标记为 `shadowed`，并记录 `overridden_by`。
+3. 同一级别出现同名（例如配置了两个团队级目录）时，配置中靠前的来源胜出，另一个同样标记为 `shadowed`，并产生一条"同级存在同名 skill"的告警。
+4. 被覆盖的 skill 不进入索引，也不能被 `load_skill` 加载，但会显示在侧边栏的"已覆盖"分组里，方便发现意外的覆盖。
+
+例：`company/code-review`、`team/code-review`、`personal/code-review` 同时存在时，公司级的被加载，它的 `overrides` 为 `["team", "personal"]`；另外两个的 `overridden_by` 为 `company`。
+
+### 5.5 Skill 注入、token 统计与长度控制（B4）
+
+**注入格式**（全量模式，每个 skill 一行，只放名字和描述）：
+
+```
+<skills>
+- code-review: 审查代码中的缺陷与安全风险，输出结构化评审意见；提交合并请求前使用。
+- api-design: 设计 REST 接口时使用，遵循团队接口命名与错误码规范。
+</skills>
+```
+
+**token 统计**。GLM 的分词器没有公开，本地算不出精确值，因此采用"本地估算 + 真实用量对照"：
+
+- 估算公式：`token ≈ 中日韩字符数 ÷ 1.6 + 其它字符数 ÷ 4`，向上取整。比例取自智谱官方文档中"token 与字数约 1 : 1.6"的说法。
+- 扫描时为每个 skill 算好 `index_tokens`（索引占用）和 `body_tokens`（正文占用），悬停卡片时展示。
+- 每轮对话同时展示 API 返回的真实 `prompt_tokens`，可以对照估算的偏差。
+
+**长度控制**。数量超过 200 个时，按 token 预算自动降级：
+
+| 模式 | 触发条件 | 注入内容 | 200 个 skill 时的占用 |
+| --- | --- | --- | --- |
+| 全量 `full` | 索引估算 ≤ 预算 | 全部 skill 的 name + description | 约 10K tokens |
+| 精简 `compact` | 超出预算，但只算 name 不超 | 仅 name，按级别分组 | 约 1K–1.5K tokens |
+| 检索 `retrieval` | 只算 name 仍超出 | 不注入清单 | 0 |
+
+配套措施：
+
+- 正文永远不进入 system prompt，只通过 `load_skill` 按需读取。
+- 索引里单条 description 最多保留 200 字符，超出截断并加 `…`；完整描述仍在 `SKILL.md` 里。
+- 新增工具 `search_skills(query)`：对 name 和完整 description 做关键词检索（中文按两字一组切分，无外部依赖），返回最相关的前 10 个。精简和检索模式下，system prompt 会明确提示模型"先 `search_skills` 了解用途，再 `load_skill` 读取正文"。
+- 侧边栏顶部显示当前索引模式和占用，例如"精简模式 · 1,240 / 8,000 tokens"。
+
+没有选的两种做法：
+
+- **按相关度只注入 Top-K**：需要向量模型，且有漏掉相关 skill 的风险。留作后续扩展。
+- **把 description 统一截得很短**：会丢掉"什么时候用"的信息，模型选错 skill 的概率上升。不如明确告诉模型"这里只有名字"。
+
+### 5.6 工具：load_skill 与 read_skill_file（B5）
+
+**`load_skill(name: str)`** 返回 `{name, description, level, source_dir, content, files}`，其中 `content` 是 `SKILL.md` 的正文，`files` 是可读取的引用文件列表。skill 不存在、已被覆盖或校验失败时返回 `{error}`。
+
+**`read_skill_file(name: str, path: str)`** 返回 `{name, path, content}`，`path` 是相对 skill 目录的路径。依次做以下检查，任何一步不通过就拒绝，并把原因作为工具结果返回给模型：
+
+1. `path` 必须是非空字符串，且不含 `\0`。
+2. 拒绝绝对路径：以 `/` 或 `\` 开头，或形如 `C:` 的盘符。
+3. 按 `/` 和 `\` 切分后，任一段为 `..` 即拒绝；任一段以 `.` 开头（隐藏文件或目录）即拒绝。
+4. 与 skill 目录拼接后调用 `resolve()` 展开软链接，结果必须仍在 skill 目录内。这一步兜底拦截软链接指向目录外和各种绕过写法。
+5. 必须是已存在的普通文件；大小不超过 `SKILL_FILE_MAX_BYTES`；能按 UTF-8 解码且不含 `\0`（拒绝二进制）。
+6. 返回内容超过 `TOOL_RESULT_MAX_CHARS` 时截断并注明。
+
+### 5.7 热更新 /reload（B6）
+
+- 接口 `POST /api/skills/reload`：重新扫描全部来源，返回与 `GET /api/skills` 相同的结构，外加 `changes: {added, removed, updated}`。
+- 前端在输入框里识别到 `/reload` 时不作为对话发送，而是调用该接口、刷新侧边栏，并在对话区插入一条系统提示，例如"已重新加载：成功 6 · 覆盖 2 · 失败 2（新增 1 / 移除 0 / 更新 2）"。
+- 正在进行的那一轮对话使用发起时的快照，不受影响；下一轮自动使用新的索引。
+- 命令做成注册表（名称、说明、处理函数），之后加 `/help`、`/skills` 之类只需注册一项。
+
+## 6. 接口设计
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/health` | 健康检查 |
+| GET | `/api/skills` | 全量 skill 列表（含已覆盖、失败）和索引统计 |
+| POST | `/api/skills/reload` | 重新扫描 |
+| POST | `/api/chat` | 对话，SSE 流式返回 |
+
+**`GET /api/skills` 响应示例**
+
+```json
+{
+  "loaded_at": "2026-11-29T10:30:00+08:00",
+  "summary": { "ready": 5, "shadowed": 2, "error": 2 },
+  "index": { "mode": "full", "tokens": 612, "budget": 8000 },
+  "skills": [
+    {
+      "name": "code-review",
+      "description": "审查代码中的缺陷与安全风险，输出结构化评审意见。",
+      "level": "company",
+      "source_dir": "/abs/path/skills/company/code-review",
+      "status": "ready",
+      "overridden_by": null,
+      "overrides": ["team", "personal"],
+      "index_tokens": 38,
+      "body_tokens": 412,
+      "files": [],
+      "error": null
+    },
+    {
+      "name": "bad-yaml",
+      "description": null,
+      "level": "personal",
+      "source_dir": "/abs/path/skills/personal/bad-yaml",
+      "status": "error",
+      "overridden_by": null,
+      "overrides": [],
+      "index_tokens": 0,
+      "body_tokens": 0,
+      "files": [],
+      "error": "YAML 解析失败：第 2 行 未能找到预期的键"
+    }
+  ]
+}
+```
+
+**`POST /api/chat` 请求**
+
+```json
+{ "messages": [
+  { "role": "user", "content": "帮我审查这段代码" },
+  { "role": "assistant", "content": "……" },
+  { "role": "user", "content": "继续" }
+] }
+```
+
+最后一条必须是 `user`。
+
+**`POST /api/chat` 响应**（`text/event-stream`）
+
+| event | data | 时机 |
+| --- | --- | --- |
+| `turn_start` | `{turn_id, skill_count, index_mode, index_tokens}` | 开始处理本轮 |
+| `tool_call` | `{call_id, tool, arguments}` | 模型发起工具调用 |
+| `skill_loaded` | `{name, via, path, ok}`，`via` 为 `load_skill` 或 `read_skill_file` | 工具执行完毕，`ok` 表示是否成功 |
+| `delta` | `{content}` | 回复文本增量 |
+| `usage` | `{prompt_tokens, completion_tokens, total_tokens}` | API 返回了 `usage` 时 |
+| `turn_end` | `{skills: [{name, via, path}], tool_rounds}` | 本轮正常结束 |
+| `error` | `{code, message}` | 出错，之后流结束 |
+
+参数校验失败等在开流前就能发现的错误，直接返回普通 HTTP 4xx。
+
+## 7. 前端设计
+
+### 7.1 布局
+
+```
+┌────────────────────┬───────────────────────────────────────────
+│ Skills  5 已加载    │  对话
+│ 精简 · 1240/8000    │
+│ [ 搜索 skill…     ] │       用户消息
+│ ▾ 已加载 (5)        │
+│   ┌ 卡片 ─────────┐ │       助手回复（Markdown 渲染）
+│   │ code-review   │ │       本轮加载：api-design
+│   └───────────────┘ │       索引注入 5 个 · 约 612 tokens
+│ ▸ 已覆盖 (2)        │
+│ ▸ 加载失败 (1)      │  ┌──────────────────────┐  ┌──────┐
+│                    │  │ 输入消息（/reload）   │  │ 发送 │
+│                    │  └──────────────────────┘  └──────┘
+└────────────────────┴───────────────────────────────────────────
+```
+
+### 7.2 侧边栏（F1）
+
+- 顶部：标题、三个分组的数量、当前索引模式和 token 占用、搜索过滤框。
+- 分组："已加载"默认展开，"已覆盖"和"加载失败"默认折叠。
+- 卡片：name、级别标签（公司级 / 团队级 / 个人级）、description（最多 3 行）。`ready` 为正常样式；本会话正文已被读取的加一条高亮边；`shadowed` 置灰并标"已覆盖"；`error` 红色边框并显示报错摘要。
+- 悬停浮层：来源目录、是否被覆盖（被谁覆盖、覆盖了谁）、token 占用（索引 / 正文）、加载状态。浮层挂到页面 body 上，不会被侧边栏的滚动区域裁切。
+- 200 个以上卡片时，卡片使用 `content-visibility: auto` 避免一次性渲染全部内容；浮层只在悬停时渲染。
+
+### 7.3 对话区（F2）
+
+- 消息类型：用户气泡、助手气泡（Markdown 渲染）、系统提示（命令结果、错误）。
+- 生成过程中显示工具调用步骤，例如"正在加载 skill：api-design"，以及流式输出的正文。
+- 每轮结束后，在助手消息下方固定显示"本轮加载的 skill"标签，数据来自 `turn_end.skills`；同时显示"索引注入 N 个 skill · 约 X tokens"和真实的 `prompt_tokens`。本轮没有加载任何 skill 时显示"本轮未加载 skill"。
+- 输入框：Enter 发送，Shift+Enter 换行；生成过程中可以停止。
+- 对话历史保存在前端内存中，刷新页面会丢失。
+
+### 7.4 /reload 命令（F3）
+
+见 5.7。实现上是一个 `commands.ts` 注册表，输入以 `/` 开头时先匹配命令；匹配不到就提示"未知命令，可用：/reload"。
+
+### 7.5 目录结构
+
+```
+frontend/
+├── src/
+│   ├── api/            # fetch 封装、SSE 解析
+│   ├── components/     # SkillSidebar、SkillCard、SkillTooltip、
+│   │                   # ChatPanel、ChatMessage、TurnSkills、ChatInput
+│   ├── stores/         # skills.ts、chat.ts（Pinia）
+│   ├── commands/       # commands.ts
+│   ├── types/          # 与后端接口对应的 TS 类型
+│   ├── App.vue
+│   ├── main.ts
+│   └── style.css
+├── index.html
+├── vite.config.ts      # 开发时代理 /api → http://127.0.0.1:8000
+└── package.json
+```
+
+SSE 用 `fetch` + `ReadableStream` 读取（浏览器自带的 `EventSource` 只支持 GET，无法带请求体）。
+
+## 8. 安全、性能与健壮性
+
+| 方面 | 做法 |
+| --- | --- |
+| API Key | 只存在于后端环境变量；`.env` 加入 `.gitignore`，仓库里只放 `.env.example`；不下发前端 |
+| 路径穿越 | 见 5.6 的六步检查；agent 只能读 skill 目录内的文件 |
+| YAML | 只用 `safe_load` |
+| 前端渲染 | Markdown 渲染时禁用原始 HTML，防止模型输出里的脚本被执行 |
+| 跨域 | 开发环境经 Vite 代理访问 `/api`；后端 CORS 只放行本地开发地址 |
+| 并发 | 快照整体替换，读取方无锁；扫描在线程池执行 |
+| 中断 | 前端停止生成或断开连接时，后端结束本轮循环 |
+| 已知局限 | skill 正文会进入模型上下文，恶意 skill 可以诱导模型（提示词注入）。首期通过"只扫描配置中声明的可信目录"来控制，不做内容检测 |
+
+## 9. 测试计划
+
+后端用 pytest：
+
+| 文件 | 覆盖 |
+| --- | --- |
+| `test_frontmatter.py` | 合法文件；缺少 `---`；YAML 语法错误；缺 `name` 或 `description`；类型错误（如 `name: 123`）；超长；name 与目录名不一致；未知字段被忽略 |
+| `test_registry.py` | 三级同名时公司级胜出；同级同名时先声明者胜出且有告警；来源目录不存在；错误不影响其它 skill |
+| `test_path_safety.py` | `../`、绝对路径、`foo/../../x`、反斜杠形式、软链接指向目录外、隐藏文件、目录、二进制、超限文件；正常的相对路径可读 |
+| `test_index.py` | token 估算；三种模式随预算切换；description 截断；`search_skills` 命中 |
+| `test_reload.py` | 新增、修改、删除 skill 后 reload 的结果正确；下一轮对话使用新快照 |
+| `test_agent.py` | 用假的 LLM 客户端驱动：工具调用 → 回传 → 最终回答的事件顺序；每轮 skill 记录；轮数超限；错误映射 |
+
+前端对 SSE 解析器和命令注册表写少量单测（Vitest）。对话链路最后用真实的 API Key 手工联调。
+
+## 10. 演示数据
+
+仓库自带一组 skill，覆盖各个功能点：
+
+| skill | 用途 |
+| --- | --- |
+| `company/code-review`、`team/code-review`、`personal/code-review` | 同名三级，演示优先级和"已覆盖" |
+| `team/api-design`（含 `references/rest-conventions.md`） | 演示 `read_skill_file` |
+| `personal/bad-missing-desc` | 缺少 `description`，演示校验报错 |
+| `personal/bad-yaml` | YAML 语法错误 |
+| 其余若干正常 skill | 充实列表 |
+
+`scripts/gen_demo_skills.py` 可生成指定数量的 skill，用来验证 200 个以上时的模式切换。
+
+## 11. 实施顺序
+
+| 步骤 | 内容 | 验证方式 |
+| --- | --- | --- |
+| 0 | 工程骨架：backend（FastAPI + `/api/health`）、frontend（Vite + Vue 3 + TS） | 前后端都能启动 |
+| 1 | B2 + B3：发现、校验、冲突，`GET /api/skills` | pytest |
+| 2 | B4：索引构建、token 估算、预算降级、`search_skills` | pytest；生成 200+ 个 skill 验证切换 |
+| 3 | B5：两个工具与路径防护 | pytest |
+| 4 | B1：GLM 接入、Agent 循环、SSE | pytest（假客户端）+ curl 手测 |
+| 5 | B6：`POST /api/skills/reload` | pytest |
+| 6 | F1：布局、侧边栏卡片、悬停浮层 | 浏览器 |
+| 7 | F2：对话区、流式渲染、每轮 skill 展示 | 浏览器 |
+| 8 | F3：`/reload` 命令 | 浏览器 |
+| 9 | 联调、演示数据、README 定稿 | — |
+
+每一步完成后同步更新 README 里的运行命令和依赖。
+
+## 12. 待确认的决策
+
+不改的项就按"默认方案"执行。
+
+| # | 决策 | 默认方案 | 备选 |
+| --- | --- | --- | --- |
+| 1 | 后端框架 | FastAPI + Uvicorn | Flask、Django |
+| 2 | 包管理 | pip + requirements.txt；npm | uv；pnpm |
+| 3 | 前端语言与 UI | TypeScript；不引入组件库，样式自写 | JavaScript；Element Plus、Naive UI |
+| 4 | 级别的来源 | 由 skill 所在的来源目录决定 | 在 frontmatter 里写 `level` 字段 |
+| 5 | `name` 校验 | 按 Agent Skills 规范：小写字母、数字、连字符，且与目录名一致 | 放宽为只要求非空 |
+| 6 | token 统计 | 本地估算 + API 真实用量对照 | 调智谱 tokenizer 接口（精确，但每次要联网）；tiktoken（首次要下载词表） |
+| 7 | 200 个以上的长度控制 | token 预算 + 三级降级，新增 `search_skills` 工具 | 只截断 description |
+| 8 | `/reload` 的实现位置 | 前端识别命令后调用 REST 接口 | 后端在对话流里处理命令 |
+| 9 | 会话状态 | 后端无状态，前端回传历史 | 后端保存会话 |
+| 10 | 默认模型 | `glm-5.3`（官方文档的默认模型），可用 `GLM_MODEL` 修改 | `glm-4.7-flash`（免费，工具调用的稳定性需要实测） |
+| 11 | 同级同名的冲突 | 配置靠前的来源胜出，并告警 | 两个都判为加载失败 |
+
+## 13. 暂不实现
+
+- 文件变更后自动热更新（首期只做手动 `/reload`）
+- 向量检索，或按当前问题的相关度只注入 Top-K
+- 对话历史持久化
+- 点击卡片查看 skill 正文
+- 多会话管理
