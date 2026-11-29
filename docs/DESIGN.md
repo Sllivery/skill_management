@@ -525,15 +525,20 @@ SSE 用 `fetch` + `ReadableStream` 读取（浏览器自带的 `EventSource` 只
 
 ## 10. 演示数据
 
-仓库自带一组 skill，覆盖各个功能点：
+仓库自带一组短剧业务的 skill，共 10 个 `SKILL.md`（9 个不同的名字），放在 `skills/` 下，覆盖各个功能点：
 
-| skill | 用途 |
-| --- | --- |
-| `company/code-review`、`team/code-review`、`personal/code-review` | 同名三级，演示优先级和"已覆盖" |
-| `team/api-design`（含 `references/rest-conventions.md`） | 演示 `read_skill_file` |
-| `personal/bad-missing-desc` | 缺少 `description`，演示校验报错 |
-| `personal/bad-yaml` | YAML 语法错误 |
-| 其余若干正常 skill | 充实列表 |
+| skill | 级别 | 演示点 |
+| --- | --- | --- |
+| `company/short-drama-script`（含 `references/` 下 2 个文件） | 公司级 | 带引用文件，演示 `read_skill_file`；与 `short-drama-dialogue` 描述相近、容易混淆 |
+| `company/short-drama-compliance`（含 `references/platform-red-lines.md`） | 公司级 | 带引用文件；与团队级同名，胜出 |
+| `team/short-drama-compliance` | 团队级 | 被公司级同名 skill 覆盖，进入"已覆盖"分组 |
+| `team/short-drama-dialogue` | 团队级 | 与 `short-drama-script` 描述相近、容易混淆 |
+| `team/short-drama-character`（含 `templates/character-bio.md`） | 团队级 | 带模板文件 |
+| `team/short-drama-hook`、`team/short-drama-outline` | 团队级 | 正常 skill |
+| `personal/short-drama-shot-list` | 个人级 | frontmatter 格式错误：`description` 里有未加引号的半角冒号（`分镜: 按场次`），YAML 解析失败 |
+| `personal/short-drama-title`、`personal/short-drama-shooting-plan` | 个人级 | 正常 skill |
+
+启动后的预期结果：已加载 8 · 已覆盖 1 · 加载失败 1。`team/short-drama-compliance` 和 `personal/short-drama-shot-list` 是故意留的样例，不要修复或删除。
 
 `scripts/gen_demo_skills.py` 可生成指定数量的 skill，用来验证 200 个以上时的模式切换。
 
