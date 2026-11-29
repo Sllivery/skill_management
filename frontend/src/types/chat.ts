@@ -1,4 +1,6 @@
 /** 与后端 `app/schemas.py` 对应 */
+import type { IndexMode } from './skill'
+
 export type Role = 'user' | 'assistant'
 
 export interface ChatMessageDto {
@@ -8,7 +10,11 @@ export interface ChatMessageDto {
 
 /** 后端 SSE 事件，与 `docs/DESIGN.md` 第 6 节对应 */
 export type ChatEvent =
-  | { type: 'turn_start'; data: { turn_id: string } }
+  | {
+      type: 'turn_start'
+      /** 这一轮注入 prompt 的 skill 索引的信息 */
+      data: { turn_id: string; skill_count: number; index_mode: IndexMode; index_tokens: number }
+    }
   | { type: 'reasoning'; data: { content: string } }
   | { type: 'delta'; data: { content: string } }
   | {
@@ -33,6 +39,9 @@ export interface ChatMessage {
   reasoning?: string
   usage?: Usage
   finishReason?: string | null
+  /** 这一轮注入 prompt 的 skill 个数和索引的估算 token 数 */
+  skillCount?: number
+  indexTokens?: number
   /** 回复出错时的说明 */
   error?: string
   /** 用户主动停止了生成 */

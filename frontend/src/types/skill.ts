@@ -3,6 +3,9 @@ export type SkillLevel = 'company' | 'team' | 'personal'
 
 export type SkillStatus = 'ready' | 'shadowed' | 'error'
 
+/** skill 索引的注入模式：全量（名字 + 描述）、精简（只含名字）、检索（不注入） */
+export type IndexMode = 'full' | 'compact' | 'retrieval'
+
 export interface Skill {
   name: string
   /** 校验失败的 skill 没有可用的描述，为 null */
@@ -18,9 +21,10 @@ export interface Skill {
   /** skill 目录下其它文件的相对路径 */
   files: string[]
   error: string | null
-  /** 以下两项在后端接入 token 统计之后才会返回 */
-  index_tokens?: number
-  body_tokens?: number
+  /** 在索引里自己那一行占用的估算 token，没有被注入索引时为 0 */
+  index_tokens: number
+  /** 正文占用的估算 token */
+  body_tokens: number
 }
 
 export interface SkillsSummary {
@@ -29,11 +33,21 @@ export interface SkillsSummary {
   error: number
 }
 
+export interface SkillIndexInfo {
+  mode: IndexMode
+  /** 注入 prompt 的整段索引的估算 token 数 */
+  tokens: number
+  budget: number
+  /** 索引里 skill 的个数，只算已加载的 */
+  skill_count: number
+}
+
 export interface SkillsResponse {
   loaded_at: string
   summary: SkillsSummary
   /** 不影响加载的提醒，例如同一级别下有同名的 skill */
   warnings: string[]
+  index: SkillIndexInfo
   /** 按已加载、已覆盖、加载失败排列，各组内按名字排序 */
   skills: Skill[]
 }
@@ -48,6 +62,12 @@ export const STATUS_LABELS: Record<SkillStatus, string> = {
   ready: '已加载',
   shadowed: '已被覆盖',
   error: '加载失败',
+}
+
+export const INDEX_MODE_LABELS: Record<IndexMode, string> = {
+  full: '全量索引',
+  compact: '精简索引',
+  retrieval: '未注入索引',
 }
 
 /** 同名的 skill 可能同时出现在"已加载"和"已覆盖"里，需要用更多信息区分 */

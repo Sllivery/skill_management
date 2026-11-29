@@ -10,13 +10,26 @@ from pathlib import Path
 
 from app.config import SkillSource
 from app.skills.frontmatter import FrontmatterError, parse_frontmatter
-from app.skills.models import LEVEL_PRIORITY, Skill, SkillLevel, SkillSnapshot, SkillStatus
+from app.skills.index import IndexOptions, build_index
+from app.skills.models import (
+    LEVEL_PRIORITY,
+    MODE_LABELS,
+    Skill,
+    SkillLevel,
+    SkillSnapshot,
+    SkillStatus,
+)
 from app.skills.scanner import SKILL_FILE, find_skill_files, list_skill_files
+from app.skills.tokens import estimate_tokens
 
 logger = logging.getLogger(__name__)
 
 
-def load_snapshot(sources: Sequence[SkillSource], project_root: Path) -> SkillSnapshot:
+def load_snapshot(
+    sources: Sequence[SkillSource],
+    project_root: Path,
+    index_options: IndexOptions = IndexOptions(),
+) -> SkillSnapshot:
     """扫描所有来源目录并处理冲突。这是同步函数，在事件循环里请用 SkillRegistry.load。"""
     started = time.perf_counter()
     candidates: list[Skill] = []
@@ -25,7 +38,7 @@ def load_snapshot(sources: Sequence[SkillSource], project_root: Path) -> SkillSn
     for source in sources:
         root = _resolve(source.path, project_root)
         if not root.is_dir():
-            logger.warning("Skill 来源目录不存在：%s（%s级）", source.path, source.level.value)
+            logger.warning("Skill 来源目录不存在：%s（%s）", source.path, source.level.value)
             errors.append(
                 Skill(
                     name=root.name,
@@ -42,11 +55,20 @@ def load_snapshot(sources: Sequence[SkillSource], project_root: Path) -> SkillSn
             (errors if skill.status is SkillStatus.ERROR else candidates).append(skill)
 
     skills, shadowed, warnings = _resolve_conflicts(candidates)
+
+    # 正文占用对所有解析成功的 skill 都统计；索引占用只属于被注入的那部分
+    for skill in (*skills, *shadowed):
+        skill.body_tokens = estimate_tokens(skill.body)
+    index = build_index(skills, index_options)
+    for skill in skills:
+        skill.index_tokens = index.per_skill.get(skill.name, 0)
+
     snapshot = SkillSnapshot(
         skills=skills,
         shadowed=shadowed,
         errors=sorted(errors, key=lambda skill: skill.path),
         warnings=warnings,
+        index=index,
         loaded_at=datetime.now(),
     )
     logger.info(
@@ -55,6 +77,13 @@ def load_snapshot(sources: Sequence[SkillSource], project_root: Path) -> SkillSn
         len(snapshot.shadowed),
         len(snapshot.errors),
         (time.perf_counter() - started) * 1000,
+    )
+    logger.info(
+        "Skill 索引：%s模式，共 %d 个 skill，约 %d tokens（预算 %d）",
+        MODE_LABELS[index.mode],
+        index.skill_count,
+        index.tokens,
+        index.budget,
     )
     return snapshot
 
@@ -124,9 +153,15 @@ def _resolve_conflicts(candidates: list[Skill]) -> tuple[list[Skill], list[Skill
 class SkillRegistry:
     """持有当前快照。每次 load 整体替换快照，读取方不会看到扫描到一半的状态。"""
 
-    def __init__(self, sources: Sequence[SkillSource], project_root: Path) -> None:
+    def __init__(
+        self,
+        sources: Sequence[SkillSource],
+        project_root: Path,
+        index_options: IndexOptions = IndexOptions(),
+    ) -> None:
         self._sources = tuple(sources)
         self._project_root = project_root
+        self._index_options = index_options
         self._snapshot = SkillSnapshot()
 
     @property
@@ -135,6 +170,6 @@ class SkillRegistry:
 
     async def load(self) -> SkillSnapshot:
         """重新扫描并替换当前快照。目录读取在线程池里执行，不阻塞事件循环。"""
-        snapshot = await asyncio.to_thread(load_snapshot, self._sources, self._project_root)
+        snapshot = await asyncio.to_thread(load_snapshot, self._sources, self._project_root, self._index_options)
         self._snapshot = snapshot
         return snapshot

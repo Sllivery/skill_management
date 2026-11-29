@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.chat import router as chat_router
 from app.api.skills import router as skills_router
 from app.config import PROJECT_ROOT, Settings, get_settings
+from app.skills.index import IndexOptions
 from app.skills.registry import SkillRegistry
 
 logger = logging.getLogger(__name__)
@@ -31,7 +32,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # 启动时扫描一次 skill，之后只在 /reload 时重新扫描
-        registry = SkillRegistry(settings.skill_sources, PROJECT_ROOT)
+        index_options = IndexOptions(
+            token_budget=settings.skill_index_token_budget,
+            description_max_chars=settings.skill_index_desc_max_chars,
+        )
+        registry = SkillRegistry(settings.skill_sources, PROJECT_ROOT, index_options)
         await registry.load()
         app.state.skill_registry = registry
         yield

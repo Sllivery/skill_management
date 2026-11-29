@@ -252,7 +252,7 @@ backend/
 | `MAX_TOOL_ROUNDS` | 单轮对话最多的工具调用轮数 | `8` |
 | `MAX_HISTORY_MESSAGES` | 随请求携带的历史消息条数上限 | `20` |
 
-其中 `TOOL_RESULT_MAX_CHARS`、`MAX_TOOL_ROUNDS`、`SKILL_INDEX_*`、`SKILL_FILE_MAX_BYTES` 随后续 Skill 功能实现，目前后端还不读取。
+其中 `TOOL_RESULT_MAX_CHARS`、`MAX_TOOL_ROUNDS`、`SKILL_FILE_MAX_BYTES` 随后续功能实现，目前后端还不读取。
 
 ### 5.2 GLM 接入与 Agent 对话（B1）
 
@@ -286,7 +286,7 @@ messages = [system_prompt(snapshot.index)] + history + [user_message]
 
 思考模式默认开启，与接口的默认值一致。开启时，上游流里的 `reasoning_content` 会转成 `reasoning` 事件推给前端，与正文分开存放，界面折叠显示。需要更快的响应可以设置 `GLM_THINKING=disabled`。
 
-当前进度：`AgentRunner` 已实现"调用模型 → 转发事件"这一段；上面的工具循环随 B5 一起实现。
+当前进度：`AgentRunner` 已实现"调用模型 → 转发事件"这一段，system prompt 里已经带上 skill 索引；上面的工具循环随 B5 一起实现。在工具接入之前，system prompt 只列出清单，并明确告诉模型不能声称读过某个 skill 的正文，免得它编造；B5 接入后再改成"先调用 `load_skill`"。
 
 错误处理（`code` 是 `error` 事件里的字段）：
 
@@ -342,23 +342,36 @@ parse_and_validate(file) → Skill 或 SkillError
 
 **token 统计**。GLM 的分词器没有公开，本地算不出精确值，因此采用"本地估算 + 真实用量对照"：
 
-- 估算公式：`token ≈ 中日韩字符数 ÷ 1.6 + 其它字符数 ÷ 4`，向上取整。比例取自智谱官方文档中"token 与字数约 1 : 1.6"的说法。
-- 扫描时为每个 skill 算好 `index_tokens`（索引占用）和 `body_tokens`（正文占用），悬停卡片时展示。
-- 每轮对话同时展示 API 返回的真实 `prompt_tokens`，可以对照估算的偏差。
+- 估算按字符类型分类，系数来自 2026-11-29 对智谱分词接口的实测（模型 `glm-5.3-flash`），可以用 `python -m scripts.calibrate_tokens` 重新验证：
 
-**长度控制**。数量超过 200 个时，按 token 预算自动降级：
+  | 类别 | 折合的 token 数 | 说明 |
+  | --- | --- | --- |
+  | 汉字、假名、韩文 | 每个字符 0.64 个 | 与官方说的"token 与字数约 1 : 1.6"吻合 |
+  | 字母、数字 | 每个字符 0.2 个 | 夹在它们之间的连字符、下划线算作同一类 |
+  | 标点、符号 | 每个 1 个 | 单独出现的连字符（例如列表符号）按标点算 |
+  | 空格 | 不计 | 通常和相邻的词合并成一个 token |
+  | 换行 | 每个 1 个 | |
 
-| 模式 | 触发条件 | 注入内容 | 200 个 skill 时的占用 |
+- 精度：用仓库里的样例对照，纯中文描述偏差 −0.7%，英文标识符 −8.6%，完整的索引文本 −0.9%；一次真实对话的整段 prompt 估算 464、实测 464。
+- 最初设想的"汉字 ÷ 1.6 + 其它字符 ÷ 4"没有采用：它把标点和字母混在一起，对索引文本低估 14%。
+- 扫描时为每个 skill 算好 `index_tokens`（索引占用，只属于被注入的 skill）和 `body_tokens`（正文占用，解析成功的 skill 都有），悬停卡片时展示。
+- 每轮对话同时展示 API 返回的真实 `prompt_tokens`，可以对照估算的偏差。不同模型的分词器可能不同，换模型后建议重新校准。
+
+**长度控制**。skill 很多时，按 token 预算自动降级：
+
+| 模式 | 触发条件 | 注入内容 | 200 个 skill 时 |
 | --- | --- | --- | --- |
-| 全量 `full` | 索引估算 ≤ 预算 | 全部 skill 的 name + description | 约 10K tokens |
-| 精简 `compact` | 超出预算，但只算 name 不超 | 仅 name，按级别分组 | 约 1K–1.5K tokens |
+| 全量 `full` | 索引估算 ≤ 预算 | 全部 skill 的 name + description | 每个 skill 约 30–60 tokens，取决于描述长度 |
+| 精简 `compact` | 超出预算，但只算 name 不超 | 仅 name，按级别分组 | 每个 skill 约 3–5 tokens |
 | 检索 `retrieval` | 只算 name 仍超出 | 不注入清单 | 0 |
+
+只有一两个 skill 时，精简模式带着级别标签，可能比全量还长；这种情况会直接落到检索模式。
 
 配套措施：
 
 - 正文永远不进入 system prompt，只通过 `load_skill` 按需读取。
 - 索引里单条 description 最多保留 200 字符，超出截断并加 `…`；完整描述仍在 `SKILL.md` 里。
-- 新增工具 `search_skills(query)`：对 name 和完整 description 做关键词检索（中文按两字一组切分，无外部依赖），返回最相关的前 10 个。精简和检索模式下，system prompt 会明确提示模型"先 `search_skills` 了解用途，再 `load_skill` 读取正文"。
+- 新增工具 `search_skills(query)`：对 name 和完整 description 做关键词检索（中文按两字一组切分，无外部依赖），返回最相关的前 10 个。精简和检索模式下，system prompt 会明确提示模型"先 `search_skills` 了解用途，再 `load_skill` 读取正文"。这个工具随 B5 实现；在那之前，这两种模式下模型只知道有这些 skill，无法查询它们的描述。
 - 侧边栏顶部显示当前索引模式和占用，例如"精简模式 · 1,240 / 8,000 tokens"。
 
 没有选的两种做法：
@@ -391,7 +404,7 @@ parse_and_validate(file) → Skill 或 SkillError
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/health` | 健康检查 |
-| GET | `/api/skills` | 全量 skill 列表（含已覆盖、失败）和告警；索引统计随 B4 加入 |
+| GET | `/api/skills` | 全量 skill 列表（含已覆盖、失败）、告警，以及索引的模式和 token 占用 |
 | POST | `/api/skills/reload` | 重新扫描（B6） |
 | POST | `/api/chat` | 对话，SSE 流式返回 |
 
@@ -404,6 +417,7 @@ parse_and_validate(file) → Skill 或 SkillError
   "loaded_at": "2026-11-29T12:32:13.123456",
   "summary": { "ready": 8, "shadowed": 1, "error": 1 },
   "warnings": [],
+  "index": { "mode": "full", "tokens": 337, "budget": 8000, "skill_count": 8 },
   "skills": [
     {
       "name": "short-drama-compliance",
@@ -414,7 +428,9 @@ parse_and_validate(file) → Skill 或 SkillError
       "overridden_by": null,
       "overrides": ["team"],
       "files": ["references/platform-red-lines.md"],
-      "error": null
+      "error": null,
+      "index_tokens": 45,
+      "body_tokens": 513
     },
     {
       "name": "short-drama-compliance",
@@ -425,7 +441,9 @@ parse_and_validate(file) → Skill 或 SkillError
       "overridden_by": "company",
       "overrides": [],
       "files": [],
-      "error": null
+      "error": null,
+      "index_tokens": 0,
+      "body_tokens": 263
     },
     {
       "name": "short-drama-shot-list",
@@ -436,13 +454,15 @@ parse_and_validate(file) → Skill 或 SkillError
       "overridden_by": null,
       "overrides": [],
       "files": [],
-      "error": "YAML 解析失败：第 3 行第 20 列，mapping values are not allowed here。……"
+      "error": "YAML 解析失败：第 3 行第 20 列，mapping values are not allowed here。……",
+      "index_tokens": 0,
+      "body_tokens": 0
     }
   ]
 }
 ```
 
-`warnings` 是不影响加载的提醒，例如同一级别下有同名的 skill。顶层的 `index`（索引模式和 token 统计）以及每个 skill 的 `index_tokens`、`body_tokens` 随 B4 加入。
+`warnings` 是不影响加载的提醒，例如同一级别下有同名的 skill。`index` 描述注入 prompt 的那段索引：`mode` 是 `full`、`compact`、`retrieval` 之一，`tokens` 是整段索引的估算 token 数。每个 skill 的 `index_tokens` 是它在索引里自己那一行占用的 token，没有被注入时为 0；各项之和略小于 `index.tokens`，后者还包含 `<skills>` 标签。`body_tokens` 是正文的估算 token 数。
 
 **`POST /api/chat` 请求**
 
@@ -460,7 +480,7 @@ parse_and_validate(file) → Skill 或 SkillError
 
 | event | data | 时机 |
 | --- | --- | --- |
-| `turn_start` | `{turn_id}`。`skill_count`、`index_mode`、`index_tokens` 随 B4 加入 | 开始处理本轮 |
+| `turn_start` | `{turn_id, skill_count, index_mode, index_tokens}`：这一轮注入的 skill 个数、索引模式和索引的估算 token 数 | 开始处理本轮 |
 | `reasoning` | `{content}` | 思考过程的增量，只在开启思考模式时出现 |
 | `delta` | `{content}` | 回复文本增量 |
 | `usage` | `{prompt_tokens, completion_tokens, total_tokens}` | 上游返回了 `usage` 时 |
@@ -493,11 +513,11 @@ parse_and_validate(file) → Skill 或 SkillError
 
 ### 7.2 侧边栏（F1）
 
-- 顶部：标题、刷新按钮、搜索框、三种状态的数量，以及后端返回的告警。"当前索引模式和 token 占用"随 B4 加入。
+- 顶部：标题、刷新按钮、搜索框、三种状态的数量、索引的模式和 token 占用（一行说明加一条预算占用条），以及后端返回的告警。
 - 分组："已加载"默认展开，"已覆盖"和"加载失败"默认折叠，点击切换。搜索匹配名称或描述（不区分大小写）；搜索时组标题显示"匹配数 / 总数"，没有匹配项的分组不显示。
 - 卡片：name、级别标签（公司级 / 团队级 / 个人级）、description（最多 3 行）。`ready` 为正常样式，覆盖了同名 skill 的注明"覆盖了 N 个同名 skill"；`shadowed` 置灰并注明被哪一级覆盖；`error` 红色边框并显示报错摘要。"本会话正文已被读取"的高亮随 B5 加入。
 - 悬停浮层：来源目录（绝对路径）、级别、是否被覆盖（被谁覆盖、覆盖了谁）、token 占用（索引 / 正文）、加载状态、引用文件。浮层挂到页面 body 上、按视口坐标定位，不会被侧边栏的滚动区域裁切；贴近窗口底部时自动上移。鼠标停稳 120 毫秒后才出现，避免快速划过时闪烁。
-- token 占用：后端接入 token 统计（B4）之前显示"待统计"，之后自动显示数字。
+- token 占用：已加载的 skill 显示"索引 N · 正文 M tokens"；被覆盖的没有被注入，显示"未注入 · 正文 M tokens"；加载失败的显示"—"。
 - 各种状态都有提示：加载中、后端不可用（显示原因和重试按钮，重试成功后恢复）、列表为空、搜索无结果。刷新失败时保留上一次的列表。
 - 性能：分组内的卡片超过 100 张时，才对该分组启用 `content-visibility: auto`，跳过屏幕外卡片的渲染。数量少时不启用，因为被跳过渲染的内容对页内查找和读屏软件不可见。浮层只在悬停时渲染。
 
@@ -591,7 +611,7 @@ SSE 用 `fetch` + `ReadableStream` 读取（浏览器自带的 `EventSource` 只
 | 1 ✅ | B1（对话部分）：GLM 接入、SSE、错误映射。工具循环随第 5 步实现 | pytest 38 条；模拟上游的浏览器联调 |
 | 2 ✅ | F2（对话部分）：布局、对话区、流式渲染、停止、报错 | vitest 28 条；浏览器联调 41 项 |
 | 3 ✅ | B2 + B3：发现、校验、冲突，`GET /api/skills` | pytest 53 条；用仓库里的真实样例验证 |
-| 4 | B4：索引构建、token 估算、预算降级 | pytest；生成 200+ 个 skill 验证切换 |
+| 4 ✅ | B4：索引构建、token 估算、预算降级、注入 system prompt | pytest 29 条；对照智谱分词接口校准；一次真实对话验证 |
 | 5 | B5：两个工具、路径防护、Agent 工具循环、`search_skills` | pytest（假客户端） |
 | 6 | B6：`POST /api/skills/reload` | pytest |
 | 7 ✅ | F1：侧边栏卡片、悬停浮层（提前到 B4 之前完成） | vitest 8 条；浏览器联调 49 项，其中后端暂时给不出的场景用模拟响应验证 |

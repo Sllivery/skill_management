@@ -52,6 +52,10 @@ class Settings(BaseSettings):
     skill_sources: list[SkillSource] = Field(
         default_factory=lambda: [SkillSource(**source) for source in DEFAULT_SKILL_SOURCES],
     )
+    # skill 索引的 token 预算。超出后降级为只注入名字，再超出则不注入
+    skill_index_token_budget: int = 8000
+    # 索引里单条 description 最多保留的字符数
+    skill_index_desc_max_chars: int = 200
 
     @property
     def api_key_configured(self) -> bool:

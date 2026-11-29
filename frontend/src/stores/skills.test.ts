@@ -1,7 +1,7 @@
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useSkillsStore } from './skills'
-import type { Skill, SkillsResponse } from '../types/skill'
+import type { Skill, SkillIndexInfo, SkillsResponse } from '../types/skill'
 
 function skill(partial: Partial<Skill>): Skill {
   return {
@@ -14,16 +14,23 @@ function skill(partial: Partial<Skill>): Skill {
     overrides: [],
     files: [],
     error: null,
+    index_tokens: 20,
+    body_tokens: 300,
     ...partial,
   }
 }
 
-function responseOf(skills: Skill[], warnings: string[] = []): SkillsResponse {
+function responseOf(
+  skills: Skill[],
+  warnings: string[] = [],
+  index: Partial<SkillIndexInfo> = {},
+): SkillsResponse {
   const count = (status: Skill['status']) => skills.filter((item) => item.status === status).length
   return {
     loaded_at: '2026-11-29T12:00:00',
     summary: { ready: count('ready'), shadowed: count('shadowed'), error: count('error') },
     warnings,
+    index: { mode: 'full', tokens: 100, budget: 8000, skill_count: count('ready'), ...index },
     skills,
   }
 }
@@ -130,6 +137,36 @@ describe('skills store', () => {
     await store.load()
 
     expect(store.error).toBe('Skill 注册表尚未初始化')
+  })
+
+  it('索引占用说明随注入模式变化', () => {
+    const store = useSkillsStore()
+
+    store.response = responseOf(SAMPLE)
+    expect(store.indexSummary).toBe('全量索引 · 3 个 skill · 约 100 / 8000 tokens')
+    expect(store.indexUsage).toBeCloseTo(100 / 8000)
+
+    store.response = responseOf(SAMPLE, [], { mode: 'compact', tokens: 4000 })
+    expect(store.indexSummary).toBe('精简索引 · 3 个 skill（只含名字） · 约 4000 / 8000 tokens')
+
+    store.response = responseOf(SAMPLE, [], { mode: 'retrieval', tokens: 0 })
+    expect(store.indexSummary).toBe('未注入索引 · 3 个 skill · 连名字都超出了 8000 tokens 的预算')
+    expect(store.indexUsage).toBe(0)
+  })
+
+  it('索引占用不会超过预算', () => {
+    const store = useSkillsStore()
+    store.response = responseOf(SAMPLE, [], { tokens: 9000 })
+
+    expect(store.indexUsage).toBe(1)
+  })
+
+  it('还没有数据时没有索引说明', () => {
+    const store = useSkillsStore()
+
+    expect(store.index).toBeNull()
+    expect(store.indexSummary).toBe('')
+    expect(store.indexUsage).toBe(0)
   })
 
   it('刷新失败时保留上一次的列表', async () => {

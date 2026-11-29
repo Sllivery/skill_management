@@ -5,7 +5,7 @@ from enum import StrEnum
 
 from pydantic import BaseModel, Field, model_validator
 
-from app.skills.models import SkillLevel, SkillStatus
+from app.skills.models import IndexMode, SkillLevel, SkillStatus
 
 
 class Role(StrEnum):
@@ -45,6 +45,19 @@ class SkillOut(BaseModel):
     overrides: list[SkillLevel]
     files: list[str]
     error: str | None
+    # 在索引里自己那一行占用的 token，没有被注入索引时为 0
+    index_tokens: int
+    # 正文占用的 token
+    body_tokens: int
+
+
+class SkillIndexOut(BaseModel):
+    mode: IndexMode
+    # 注入 prompt 的整段索引的估算 token 数
+    tokens: int
+    budget: int
+    # 索引里 skill 的个数，只算已加载的
+    skill_count: int
 
 
 class SkillsSummary(BaseModel):
@@ -58,5 +71,7 @@ class SkillsResponse(BaseModel):
     summary: SkillsSummary
     # 需要提醒但不影响加载的情况，例如同一级别下有同名的 skill
     warnings: list[str]
+    # 注入 prompt 的 skill 索引的长度信息
+    index: SkillIndexOut
     # 包含全部状态的 skill，按已加载、已覆盖、加载失败排列
     skills: list[SkillOut]

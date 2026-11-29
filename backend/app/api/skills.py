@@ -2,7 +2,7 @@
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from app.schemas import SkillOut, SkillsResponse, SkillsSummary
+from app.schemas import SkillIndexOut, SkillOut, SkillsResponse, SkillsSummary
 from app.skills.models import Skill, SkillSnapshot
 from app.skills.registry import SkillRegistry
 
@@ -28,10 +28,13 @@ def to_skill_out(skill: Skill) -> SkillOut:
         overrides=skill.overrides,
         files=skill.files,
         error=skill.error,
+        index_tokens=skill.index_tokens,
+        body_tokens=skill.body_tokens,
     )
 
 
 def to_response(snapshot: SkillSnapshot) -> SkillsResponse:
+    index = snapshot.index
     return SkillsResponse(
         loaded_at=snapshot.loaded_at,
         summary=SkillsSummary(
@@ -40,6 +43,12 @@ def to_response(snapshot: SkillSnapshot) -> SkillsResponse:
             error=len(snapshot.errors),
         ),
         warnings=snapshot.warnings,
+        index=SkillIndexOut(
+            mode=index.mode,
+            tokens=index.tokens,
+            budget=index.budget,
+            skill_count=index.skill_count,
+        ),
         # 已加载的排在前面，方便前端直接取用
         skills=[to_skill_out(skill) for skill in (*snapshot.skills, *snapshot.shadowed, *snapshot.errors)],
     )

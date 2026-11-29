@@ -8,6 +8,10 @@ let nextId = 1
 
 function applyEvent(reply: ChatMessage, event: ChatEvent): void {
   switch (event.type) {
+    case 'turn_start':
+      reply.skillCount = event.data.skill_count
+      reply.indexTokens = event.data.index_tokens
+      break
     case 'reasoning':
       reply.reasoning = (reply.reasoning ?? '') + event.data.content
       break
@@ -25,7 +29,7 @@ function applyEvent(reply: ChatMessage, event: ChatEvent): void {
       reply.finishReason = event.data.finish_reason
       break
     default:
-      // turn_start 目前没有需要展示的信息
+      // error 由调用方处理，不会走到这里
       break
   }
 }

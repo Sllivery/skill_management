@@ -13,6 +13,7 @@ def write_skill(
     name: str,
     *,
     directory: str | None = None,
+    description: str = "",
     frontmatter: str | None = None,
     body: str = BODY,
     files: dict[str, str] | None = None,
@@ -22,12 +23,12 @@ def write_skill(
     """在 root 下写一个名为 <name> 的 skill 目录，返回这个目录。
 
     directory 用于把 skill 放到更深的分类目录里，最后一级目录默认就是 name
-    （规则要求 `name` 与所在目录名一致）。
+    （规则要求 `name` 与所在目录名一致）。frontmatter 优先于 description。
     """
     skill_dir = root / (directory or name)
     skill_dir.mkdir(parents=True, exist_ok=True)
     if frontmatter is None:
-        frontmatter = f"---\nname: {name}\ndescription: 示例描述，说明什么时候使用 {name}。\n---\n"
+        frontmatter = f"---\nname: {name}\ndescription: {description or f'示例描述，说明什么时候使用 {name}。'}\n---\n"
     (skill_dir / filename).write_text(frontmatter + body, encoding=encoding)
     for relative, content in (files or {}).items():
         target = skill_dir / relative

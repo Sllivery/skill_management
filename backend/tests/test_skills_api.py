@@ -2,7 +2,7 @@ from pathlib import Path
 
 from starlette.testclient import TestClient
 
-from app.config import SkillSource
+from app.config import DEFAULT_SKILL_SOURCES, SkillSource
 from app.skills.models import SkillLevel
 from tests.app_helpers import make_test_client
 from tests.fakes import make_settings
@@ -18,6 +18,8 @@ SKILL_FIELDS = {
     "overrides",
     "files",
     "error",
+    "index_tokens",
+    "body_tokens",
 }
 
 
@@ -52,7 +54,9 @@ def test_skill_records_match_the_contract(tmp_path: Path):
     with client_for(tmp_path) as client:
         body = client.get("/api/skills").json()
 
-    assert set(body) == {"loaded_at", "summary", "warnings", "skills"}
+    assert set(body) == {"loaded_at", "summary", "warnings", "index", "skills"}
+    assert body["index"] == {"mode": "full", "tokens": body["index"]["tokens"], "budget": 8000, "skill_count": 1}
+    assert body["index"]["tokens"] > 0
     winner, loser, broken = body["skills"]
     assert set(winner) == SKILL_FIELDS
     assert winner["overridden_by"] is None
@@ -63,6 +67,36 @@ def test_skill_records_match_the_contract(tmp_path: Path):
     assert loser["overrides"] == []
     assert broken["description"] is None
     assert "缺少必填字段 `description`" in broken["error"]
+
+
+def test_token_counts_are_reported_per_skill(tmp_path: Path):
+    write_level_skill(tmp_path, SkillLevel.COMPANY, "review", description="审查代码时使用")
+    write_level_skill(tmp_path, SkillLevel.TEAM, "review")
+    write_level_skill(tmp_path, SkillLevel.PERSONAL, "broken", frontmatter="---\nname: broken\n---\n")
+
+    with client_for(tmp_path) as client:
+        body = client.get("/api/skills").json()
+
+    winner, loser, broken = body["skills"]
+    # 只有被注入索引的 skill 才有索引占用；解析成功的 skill 都有正文占用
+    assert winner["index_tokens"] > 0
+    assert winner["body_tokens"] > 0
+    assert loser["index_tokens"] == 0
+    assert loser["body_tokens"] > 0
+    assert broken["index_tokens"] == 0
+    assert broken["body_tokens"] == 0
+
+
+def test_index_reports_how_many_skills_were_injected(tmp_path: Path):
+    write_level_skill(tmp_path, SkillLevel.COMPANY, "review")
+    write_level_skill(tmp_path, SkillLevel.TEAM, "outline")
+
+    with client_for(tmp_path) as client:
+        body = client.get("/api/skills").json()
+
+    # 被覆盖的和失败的都不计入
+    assert body["index"]["skill_count"] == 2
+    assert body["index"]["mode"] == "full"
 
 
 def test_same_level_conflict_is_surfaced_as_a_warning(tmp_path: Path):
@@ -102,8 +136,10 @@ def test_request_before_startup_returns_500(tmp_path: Path):
 
 
 def test_real_project_skills_load_at_startup():
-    # 使用默认配置，扫描仓库里的 skills/ 目录
-    with make_test_client(make_settings()) as client:
+    # 显式使用默认的来源配置，扫描仓库里真实的 skills/ 目录。
+    # 其它测试不指定来源时不会扫描它，见 tests/app_helpers.py
+    settings = make_settings(skill_sources=[SkillSource(**source) for source in DEFAULT_SKILL_SOURCES])
+    with make_test_client(settings) as client:
         body = client.get("/api/skills").json()
 
     skills = {(skill["name"], skill["status"]): skill for skill in body["skills"]}

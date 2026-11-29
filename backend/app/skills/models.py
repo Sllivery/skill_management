@@ -48,6 +48,39 @@ class Skill(BaseModel):
     overrides: list[SkillLevel] = Field(default_factory=list)
     error: str | None = None
     mtime: float | None = None
+    # 这个 skill 在索引里自己那一行占用的 token；没有被注入索引时为 0
+    index_tokens: int = 0
+    # 正文占用的 token
+    body_tokens: int = 0
+
+
+class IndexMode(StrEnum):
+    FULL = "full"  # 注入全部 skill 的名字和描述
+    COMPACT = "compact"  # 只注入名字，按级别分组
+    RETRIEVAL = "retrieval"  # 不注入清单
+
+
+MODE_LABELS: dict[IndexMode, str] = {
+    IndexMode.FULL: "全量",
+    IndexMode.COMPACT: "精简",
+    IndexMode.RETRIEVAL: "检索",
+}
+
+
+class SkillIndex(BaseModel):
+    """注入 system prompt 的 skill 清单，以及它的长度信息。"""
+
+    mode: IndexMode = IndexMode.FULL
+    # 注入 prompt 的那段文字，包含 <skills> 标签；retrieval 模式下为空
+    text: str = ""
+    # 整段文字的估算 token 数
+    tokens: int = 0
+    # token 预算
+    budget: int = 0
+    # 清单里 skill 的个数，只算已加载的
+    skill_count: int = 0
+    # 每个已加载的 skill 自己那一行占用的 token。各项之和与 tokens 不完全相等，后者还含标签
+    per_skill: dict[str, int] = Field(default_factory=dict)
 
 
 class SkillSnapshot(BaseModel):
@@ -58,6 +91,8 @@ class SkillSnapshot(BaseModel):
     errors: list[Skill] = Field(default_factory=list)
     # 需要提醒但不影响加载的情况，例如同级目录下有同名 skill
     warnings: list[str] = Field(default_factory=list)
+    # 由已加载的 skill 构建的索引
+    index: SkillIndex = Field(default_factory=SkillIndex)
     loaded_at: datetime = Field(default_factory=datetime.now)
 
     @property

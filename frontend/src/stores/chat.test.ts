@@ -45,7 +45,7 @@ describe('chat store', () => {
   it('把回复流式写入同一条消息，并带上 token 用量', async () => {
     mockFetch(
       sseResponse(
-        ['turn_start', { turn_id: 't1' }],
+        ['turn_start', { turn_id: 't1', skill_count: 8, index_mode: 'full', index_tokens: 337 }],
         ['delta', { content: '你' }],
         ['delta', { content: '好' }],
         ['usage', { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 }],
@@ -68,6 +68,9 @@ describe('chat store', () => {
     expect(lastReply().error).toBeUndefined()
     expect(lastReply().stopped).toBeUndefined()
     expect(chat.streaming).toBe(false)
+    // 这一轮注入 prompt 的 skill 索引信息，来自 turn_start 事件
+    expect(lastReply().skillCount).toBe(8)
+    expect(lastReply().indexTokens).toBe(337)
   })
 
   it('正常结束的回复不会被标记成"已停止"', async () => {

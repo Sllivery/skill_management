@@ -10,6 +10,7 @@ from app.agent.client import Finish, LlmClient, LlmError, ReasoningDelta, TextDe
 from app.agent.prompt import build_messages, build_system_prompt
 from app.config import Settings
 from app.schemas import ChatMessage
+from app.skills.models import MODE_LABELS, SkillIndex
 
 logger = logging.getLogger(__name__)
 
@@ -34,16 +35,31 @@ class AgentRunner:
         self._client = client
         self._settings = settings
 
-    async def run(self, conversation: list[ChatMessage]) -> AsyncIterator[TurnEvent]:
-        """conversation 是完整对话，最后一条是本轮的用户输入。"""
+    async def run(self, conversation: list[ChatMessage], index: SkillIndex) -> AsyncIterator[TurnEvent]:
+        """执行一轮对话。conversation 是完整对话，最后一条是本轮的用户输入。
+
+        index 是本轮开始时取到的 skill 索引，整轮对话都用这一份。
+        """
         turn_id = uuid.uuid4().hex
         started = time.perf_counter()
-        yield TurnEvent("turn_start", {"turn_id": turn_id})
+        yield TurnEvent(
+            "turn_start",
+            {
+                "turn_id": turn_id,
+                "skill_count": index.skill_count,
+                "index_mode": index.mode.value,
+                "index_tokens": index.tokens,
+            },
+        )
 
-        messages = build_messages(
-            conversation,
-            build_system_prompt(),
-            self._settings.max_history_messages,
+        system_prompt = build_system_prompt(index)
+        messages = build_messages(conversation, system_prompt, self._settings.max_history_messages)
+        logger.info(
+            "对话轮次 %s 开始：索引 %s模式，%d 个 skill，约 %d tokens",
+            turn_id,
+            MODE_LABELS[index.mode],
+            index.skill_count,
+            index.tokens,
         )
         finish_reason = None
         tokens = None

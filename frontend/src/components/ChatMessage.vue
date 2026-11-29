@@ -49,6 +49,9 @@ const waiting = computed(
         <span v-else-if="message.finishReason === 'length'" class="msg__tag msg__tag--warn">
           已达到长度上限，回答可能不完整
         </span>
+        <span v-if="message.skillCount !== undefined">
+          注入 {{ message.skillCount }} 个 skill · 索引约 {{ message.indexTokens }} tokens
+        </span>
         <span v-if="message.usage">
           输入 {{ message.usage.promptTokens }} · 输出 {{ message.usage.completionTokens }} tokens
         </span>

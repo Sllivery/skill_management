@@ -46,8 +46,11 @@ const overrideText = computed(() => {
 
 const tokenText = computed(() => {
   const skill = props.skill
-  if (!skill || skill.index_tokens === undefined) return '待统计'
-  return `索引 ${skill.index_tokens} · 正文 ${skill.body_tokens ?? '-'} tokens`
+  if (!skill) return ''
+  if (skill.status === 'error') return '—'
+  const body = `正文 ${skill.body_tokens} tokens`
+  // 被覆盖的 skill 不会被注入 prompt，只有正文占用
+  return skill.status === 'shadowed' ? `未注入 · ${body}` : `索引 ${skill.index_tokens} · ${body}`
 })
 
 const statusText = computed(() => {

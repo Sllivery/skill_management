@@ -2,7 +2,7 @@
 
 技能管理 Agent（面试笔试项目），前后端分离架构。后端扫描并管理项目中的 skill，把它们提供给 GLM 模型按需加载；前端提供 skill 侧边栏和模型对话框。
 
-> 当前进度：已完成对话功能（流式输出、多轮对话、停止生成、报错提示），Skill 的发现、校验和同名冲突处理（`GET /api/skills`），以及侧边栏里的 Skill 列表（分组、搜索、悬停详情）。尚未实现：Skill 注入到 prompt 和 token 统计、`load_skill` 等工具、`/reload`。侧边栏悬停详情里的 token 占用目前显示"待统计"。
+> 当前进度：已完成对话功能（流式输出、多轮对话、停止生成、报错提示），Skill 的发现、校验和同名冲突处理，侧边栏里的 Skill 列表，以及把 skill 的名字和描述注入 prompt 并统计 token 占用。尚未实现：`load_skill`、`read_skill_file` 等工具（模型目前只知道有哪些 skill，还不能读取正文）、`/reload`。
 
 | 层级 | 技术 | 版本要求 |
 | --- | --- | --- |
@@ -38,6 +38,7 @@ cp backend/.env.example backend/.env
 - 付费模型需要账户里有余额或资源包，否则会提示"模型服务账户额度不足"。
 - `glm-5.3` 系列始终思考，不支持关闭思考模式。其它模型想要更快的响应，可以设置 `GLM_THINKING=disabled`。
 - Skill 默认从项目根目录下的 `skills/company`、`skills/team`、`skills/personal` 三个目录加载，分别对应公司级、团队级、个人级。
+- 每轮对话会把已加载的 skill 以"名字 + 描述"的形式注入 prompt。估算的 token 数超过 `SKILL_INDEX_TOKEN_BUDGET`（默认 8000）时降级为只注入名字，再超过则不注入。token 数是本地估算的，想对照智谱的分词接口验证精度，在 `backend/` 下运行 `python -m scripts.calibrate_tokens`。
 
 ### 1.3 启动后端
 

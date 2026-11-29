@@ -37,6 +37,10 @@ function countLabel(status: SkillStatus, matched: number): string {
   if (!skills.query.trim()) return String(matched)
   return `${matched} / ${skills.summary[status]}`
 }
+
+const indexTitle =
+  '每个已加载的 skill 以「名字 + 描述」的形式注入到 prompt。' +
+  'token 数是本地估算值，超出预算时只注入名字，再超出则不注入。'
 </script>
 
 <template>
@@ -66,6 +70,13 @@ function countLabel(status: SkillStatus, matched: number): string {
         已加载 {{ skills.summary.ready }} · 已覆盖 {{ skills.summary.shadowed }} · 失败
         {{ skills.summary.error }}
       </p>
+      <!-- 注入 prompt 的 skill 索引占用了多少预算 -->
+      <div v-if="skills.index" class="sidebar__index" :title="indexTitle">
+        <span class="sidebar__index-text">{{ skills.indexSummary }}</span>
+        <span class="sidebar__usage" aria-hidden="true">
+          <span class="sidebar__usage-fill" :style="{ width: `${skills.indexUsage * 100}%` }" />
+        </span>
+      </div>
       <p v-for="warning in skills.warnings" :key="warning" class="sidebar__warning">{{ warning }}</p>
     </div>
 
@@ -172,6 +183,35 @@ function countLabel(status: SkillStatus, matched: number): string {
   margin: 8px 0 0;
   color: var(--muted);
   font-size: 12px;
+}
+
+.sidebar__index {
+  margin-top: 8px;
+}
+
+.sidebar__index-text {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: help;
+}
+
+.sidebar__usage {
+  display: block;
+  height: 3px;
+  margin-top: 6px;
+  border-radius: 2px;
+  background: var(--code-bg);
+  overflow: hidden;
+}
+
+.sidebar__usage-fill {
+  display: block;
+  height: 100%;
+  min-width: 2px;
+  border-radius: 2px;
+  background: var(--primary);
+  transition: width 0.3s;
 }
 
 .sidebar__warning {

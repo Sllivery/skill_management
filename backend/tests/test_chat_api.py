@@ -1,10 +1,13 @@
+from pathlib import Path
 from types import SimpleNamespace
 
 from app.agent.client import Finish, LlmError, TextDelta, Usage
 from app.agent.prompt import BASE_SYSTEM_PROMPT
 from app.api.chat import get_llm_client
+from app.skills.models import SkillLevel
 from tests.app_helpers import make_test_client
 from tests.fakes import FakeClient, make_settings, parse_sse
+from tests.skill_fixtures import sources, write_level_skill
 
 HI = [{"role": "user", "content": "hi"}]
 
@@ -55,7 +58,7 @@ def test_reply_is_streamed_as_sse_events():
 
     events = parse_sse(raw)
     assert [name for name, _ in events] == ["turn_start", "delta", "delta", "usage", "turn_end"]
-    assert set(events[0][1]) == {"turn_id"}
+    assert set(events[0][1]) == {"turn_id", "skill_count", "index_mode", "index_tokens"}
     assert events[1][1] == {"content": "你"}
     assert events[2][1] == {"content": "好"}
     assert events[3][1] == {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
@@ -97,3 +100,32 @@ def test_model_client_is_created_once_and_reused():
 
     assert first is second
     assert app.state.llm_client is first
+
+
+def test_skill_index_is_injected_into_the_system_prompt(tmp_path: Path):
+    write_level_skill(tmp_path, SkillLevel.TEAM, "outline", description="规划分集大纲时使用")
+    fake = FakeClient([TextDelta("ok"), Finish("stop")])
+    # 进入 with 块才会执行启动流程、扫描 skill
+    with make_test_client(make_settings(skill_sources=sources(tmp_path)), fake) as client:
+        response, raw = ask(client)
+
+    assert response.status_code == 200
+    name, data = parse_sse(raw)[0]
+    assert name == "turn_start"
+    assert data["skill_count"] == 1
+    assert data["index_mode"] == "full"
+    assert data["index_tokens"] > 0
+    system_prompt = fake.requests[0][0]["content"]
+    assert system_prompt.endswith("<skills>\n- outline: 规划分集大纲时使用\n</skills>")
+
+
+def test_without_scanned_skills_no_index_is_injected():
+    fake = FakeClient([TextDelta("ok"), Finish("stop")])
+    with make_test_client(make_settings(), fake) as client:
+        _, raw = ask(client)
+
+    name, data = parse_sse(raw)[0]
+    assert data["skill_count"] == 0
+    assert data["index_mode"] == "full"
+    assert data["index_tokens"] == 0
+    assert fake.requests[0][0]["content"] == BASE_SYSTEM_PROMPT

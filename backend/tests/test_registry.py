@@ -2,8 +2,10 @@ import asyncio
 from pathlib import Path
 
 from app.config import PROJECT_ROOT, SkillSource
-from app.skills.models import Skill, SkillLevel, SkillStatus
+from app.skills.index import IndexOptions
+from app.skills.models import IndexMode, Skill, SkillLevel, SkillStatus
 from app.skills.registry import SkillRegistry, load_snapshot
+from app.skills.tokens import estimate_tokens
 from tests.skill_fixtures import BODY, sources, write_level_skill, write_skill
 
 
@@ -149,3 +151,41 @@ def test_registry_load_replaces_the_snapshot(tmp_path: Path):
     write_level_skill(tmp_path, SkillLevel.PERSONAL, "later")
     asyncio.run(registry.load())
     assert [skill.name for skill in registry.current.skills] == ["later"]
+
+
+def test_index_and_token_counts_are_built_from_loaded_skills(tmp_path: Path):
+    write_level_skill(tmp_path, SkillLevel.COMPANY, "review")
+    write_level_skill(tmp_path, SkillLevel.TEAM, "review")
+    write_level_skill(tmp_path, SkillLevel.PERSONAL, "broken", frontmatter="---\nname: broken\n---\n")
+
+    snapshot = load(tmp_path)
+
+    assert snapshot.index.mode is IndexMode.FULL
+    assert snapshot.index.skill_count == 1
+    assert snapshot.index.text == "<skills>\n- review: 示例描述，说明什么时候使用 review。\n</skills>"
+    assert snapshot.index.tokens == estimate_tokens(snapshot.index.text)
+    winner = only(snapshot, "skills")
+    assert winner.index_tokens == snapshot.index.per_skill["review"]
+    assert winner.body_tokens == estimate_tokens(winner.body) > 0
+    loser = only(snapshot, "shadowed")
+    assert loser.index_tokens == 0
+    assert loser.body_tokens > 0
+    assert error_named(snapshot, "broken").body_tokens == 0
+
+
+def test_index_budget_is_configurable(tmp_path: Path):
+    for name in ("a", "b", "c"):
+        write_level_skill(tmp_path, SkillLevel.TEAM, name, description="这是一个为了把全量索引撑大一些而写的比较长的描述。")
+    full = load(tmp_path).index
+    # 预算刚好等于精简索引的长度：全量放不下，精简刚好放得下
+    compact_tokens = load_snapshot(sources(tmp_path), tmp_path, IndexOptions(token_budget=full.tokens - 1)).index.tokens
+
+    roomy = full
+    tight = load_snapshot(sources(tmp_path), tmp_path, IndexOptions(token_budget=compact_tokens)).index
+    cramped = load_snapshot(sources(tmp_path), tmp_path, IndexOptions(token_budget=compact_tokens - 1)).index
+
+    assert roomy.mode is IndexMode.FULL
+    assert tight.mode is IndexMode.COMPACT
+    assert tight.budget == compact_tokens
+    assert tight.tokens == compact_tokens
+    assert cramped.mode is IndexMode.RETRIEVAL
