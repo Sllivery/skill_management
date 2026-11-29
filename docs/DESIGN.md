@@ -1,8 +1,8 @@
 # skill_management 设计文档
 
-> 状态：**待确认** · 2026-11-29
+> 状态：**实施中** · 2026-11-29
 >
-> 本文是编码前的设计基线。确认后按第 11 节的顺序分功能点实现；实现中如有调整，同步更新本文与 [README](../README.md)。需要你拍板的项集中在第 12 节，每项都给了默认方案。
+> 本文是设计基线，实现中如有调整，同步更新本文与 [README](../README.md)。第 12 节的决策没有收到修改意见，均按默认方案执行。当前进度见第 11 节。
 
 ## 1. 项目概述
 
@@ -87,10 +87,10 @@
 | --- | --- | --- |
 | 后端框架 | FastAPI + Uvicorn | 原生 async，SSE 流式返回简单，请求体自动校验，自带接口文档 |
 | LLM 接入 | `openai` SDK 指向智谱兼容地址 | 智谱接口兼容 OpenAI 格式（已核对官方文档），流式解析和工具调用拼接由 SDK 处理；通过 `LLMClient` 接口隔离，方便更换模型服务 |
-| Agent 循环 | 自实现轻量工具循环 | 逻辑只有十几行，便于控制 token 和事件流，不引入 LangChain 等框架 |
+| Agent 循环 | 自实现轻量工具循环 | 逻辑只有十几行，便于控制 token 和事件流，不引入 LangChain 等框架（评估过 deepagents，不采用，见第 14 节） |
 | 配置 | pydantic-settings + `.env` | 环境变量与 `.env` 统一管理 |
 | YAML 解析 | PyYAML（`safe_load`） | 安全加载，不会实例化任意对象 |
-| 后端测试 | pytest + httpx | |
+| 后端测试 | pytest + httpx2 | httpx2 同时是 openai SDK 和 FastAPI 测试客户端的依赖，用来模拟上游的 HTTP 响应 |
 | 前端 | Vue 3 + Vite + TypeScript + Pinia | Composition API + `<script setup>` |
 | 前端依赖 | markdown-it | 渲染模型回复；不引入 UI 组件库，样式自写 |
 | 包管理 | pip + requirements.txt；npm | 无需额外安装工具 |
@@ -235,7 +235,11 @@ backend/
 | --- | --- | --- |
 | `GLM_API_KEY` | 智谱 API Key，必填 | — |
 | `GLM_BASE_URL` | OpenAI 兼容接口地址；使用 Coding Plan 的 Key 时改为 `https://open.bigmodel.cn/api/coding/paas/v4` | `https://open.bigmodel.cn/api/paas/v4` |
-| `GLM_MODEL` | 模型 code | `glm-5.3` |
+| `GLM_MODEL` | 模型 code | `glm-5.4` |
+| `GLM_THINKING` | 思考模式：`enabled` / `disabled` / `default`（不发送该参数） | `enabled` |
+| `GLM_MAX_TOKENS` | 模型输出的 token 数上限，留空则不发送该参数 | `65536` |
+| `GLM_TEMPERATURE` | 采样温度，取值 0 到 1 | `1.0` |
+| `REQUEST_TIMEOUT_SECONDS` | 请求超时时间 | `120` |
 | `SKILL_SOURCES` | 来源目录与级别（JSON 数组，见 4.1） | `skills/` 下 company / team / personal 三个目录 |
 | `SKILL_INDEX_TOKEN_BUDGET` | 索引 token 预算 | `8000` |
 | `SKILL_INDEX_DESC_MAX_CHARS` | 索引中单条 description 的最大字符数 | `200` |
@@ -244,15 +248,18 @@ backend/
 | `MAX_TOOL_ROUNDS` | 单轮对话最多的工具调用轮数 | `8` |
 | `MAX_HISTORY_MESSAGES` | 随请求携带的历史消息条数上限 | `20` |
 
+其中 `SKILL_*`、`TOOL_RESULT_MAX_CHARS`、`MAX_TOOL_ROUNDS` 随 Skill 功能实现，目前后端还不读取。
+
 ### 5.2 GLM 接入与 Agent 对话（B1）
 
-调用方式：`openai` SDK 配置 `base_url`，`stream=True`。以下事实已于 2026-11-29 对照智谱官方文档核对，实现时会再用真实请求验证：
+调用方式：`openai` SDK 配置 `base_url`，`stream=True`。以下事实已于 2026-11-29 对照智谱官方文档核对，并用模拟的响应流验证过解析逻辑；还没有用真实 API Key 联调：
 
 - 接口为 `POST {base_url}/chat/completions`，Bearer 鉴权。
 - 流式响应默认在**最后一个数据块**返回 `usage`（`prompt_tokens`、`completion_tokens`）。
 - 工具使用 OpenAI 格式的 function 定义；响应里是 `tool_calls[{id, function: {name, arguments}}]`；结果以 `role: tool` + `tool_call_id` 回传。
 - 工具调用默认在流中一次性完整返回；实现时仍按 `index` 累加拼接，两种返回方式都兼容。
 - `finish_reason` 可能是 `sensitive`（内容安全拦截）、`network_error`、`model_context_window_exceeded`，要转成可读的错误。
+- 请求参数：`thinking.type` 默认就是 `enabled`；`temperature` 取值 0 到 1，GLM-5 系列默认 1.0；`max_tokens` 上限 128K。
 
 Agent 循环：
 
@@ -271,18 +278,28 @@ messages = [system_prompt(snapshot.index)] + history + [user_message]
         得到最终回答，结束
 ```
 
-会话保持无状态：前端保存并回传历史（只含 user / assistant 的文本）。工具调用的中间消息只在当轮使用，不进入历史。
+会话保持无状态：前端保存并回传历史（只含 user / assistant 的文本，没有内容的消息不回传）。工具调用的中间消息只在当轮使用，不进入历史。
 
-错误处理：
+思考模式默认开启，与接口的默认值一致。开启时，上游流里的 `reasoning_content` 会转成 `reasoning` 事件推给前端，与正文分开存放，界面折叠显示。需要更快的响应可以设置 `GLM_THINKING=disabled`。
+
+当前进度：`AgentRunner` 已实现"调用模型 → 转发事件"这一段；上面的工具循环随 B5 一起实现。
+
+错误处理（`code` 是 `error` 事件里的字段）：
 
 | 情况 | 返回给前端的信息 |
 | --- | --- |
-| 未配置 `GLM_API_KEY` | 服务端未配置 GLM_API_KEY |
-| 401 | API Key 无效 |
-| 429 | 请求过于频繁或额度不足 |
-| `finish_reason = sensitive` | 内容触发安全审核，已被拦截 |
-| 超时、网络错误 | 模型服务暂时不可用，请稍后重试 |
-| 工具轮数达到上限 | 本轮工具调用次数过多，已停止 |
+| 未配置 `GLM_API_KEY` | 开流之前直接返回 HTTP 500，提示在 `backend/.env` 中配置 |
+| 401 | `unauthorized`：API Key 无效或已失效 |
+| 429 | `rate_limited`：请求过于频繁或额度不足 |
+| 400 且上游错误码为 1301 | `content_filtered`：内容触发安全审核 |
+| 其它 400 | `bad_request`：附上游返回的说明 |
+| 其它非 2xx | `upstream_error`：附 HTTP 状态码和上游说明 |
+| 超时 | `timeout`：模型服务响应超时 |
+| 连接失败 | `network_error`：无法连接模型服务 |
+| `finish_reason = sensitive` | `content_filtered`：内容触发安全审核 |
+| `finish_reason = network_error` | `upstream_error`：模型推理异常 |
+| `finish_reason = model_context_window_exceeded` | `context_exceeded`：对话超出上下文窗口 |
+| 工具轮数达到上限 | 随 B5 实现 |
 
 ### 5.3 Skill 发现与校验（B2）
 
@@ -424,15 +441,16 @@ parse_and_validate(file) → Skill 或 SkillError
 
 | event | data | 时机 |
 | --- | --- | --- |
-| `turn_start` | `{turn_id, skill_count, index_mode, index_tokens}` | 开始处理本轮 |
-| `tool_call` | `{call_id, tool, arguments}` | 模型发起工具调用 |
-| `skill_loaded` | `{name, via, path, ok}`，`via` 为 `load_skill` 或 `read_skill_file` | 工具执行完毕，`ok` 表示是否成功 |
+| `turn_start` | `{turn_id}`。`skill_count`、`index_mode`、`index_tokens` 随 B4 加入 | 开始处理本轮 |
+| `reasoning` | `{content}` | 思考过程的增量，只在开启思考模式时出现 |
 | `delta` | `{content}` | 回复文本增量 |
-| `usage` | `{prompt_tokens, completion_tokens, total_tokens}` | API 返回了 `usage` 时 |
-| `turn_end` | `{skills: [{name, via, path}], tool_rounds}` | 本轮正常结束 |
+| `usage` | `{prompt_tokens, completion_tokens, total_tokens}` | 上游返回了 `usage` 时 |
+| `turn_end` | `{finish_reason}`。`skills`、`tool_rounds` 随 B5 加入 | 本轮正常结束 |
 | `error` | `{code, message}` | 出错，之后流结束 |
 
-参数校验失败等在开流前就能发现的错误，直接返回普通 HTTP 4xx。
+`tool_call`、`skill_loaded` 两个事件随 B5 加入。前端会忽略不认识的事件，后端可以先加新事件。
+
+参数校验失败等在开流前就能发现的错误，直接返回 HTTP 4xx。
 
 ## 7. 前端设计
 
@@ -544,26 +562,29 @@ SSE 用 `fetch` + `ReadableStream` 读取（浏览器自带的 `EventSource` 只
 
 ## 11. 实施顺序
 
+先做对话功能，再逐项接入 Skill。带 ✅ 的已完成（2026-11-29）。
+
 | 步骤 | 内容 | 验证方式 |
 | --- | --- | --- |
-| 0 | 工程骨架：backend（FastAPI + `/api/health`）、frontend（Vite + Vue 3 + TS） | 前后端都能启动 |
-| 1 | B2 + B3：发现、校验、冲突，`GET /api/skills` | pytest |
-| 2 | B4：索引构建、token 估算、预算降级、`search_skills` | pytest；生成 200+ 个 skill 验证切换 |
-| 3 | B5：两个工具与路径防护 | pytest |
-| 4 | B1：GLM 接入、Agent 循环、SSE | pytest（假客户端）+ curl 手测 |
-| 5 | B6：`POST /api/skills/reload` | pytest |
-| 6 | F1：布局、侧边栏卡片、悬停浮层 | 浏览器 |
-| 7 | F2：对话区、流式渲染、每轮 skill 展示 | 浏览器 |
-| 8 | F3：`/reload` 命令 | 浏览器 |
-| 9 | 联调、演示数据、README 定稿 | — |
+| 0 ✅ | 工程骨架：backend（FastAPI + `/api/health`）、frontend（Vite + Vue 3 + TS） | 前后端都能启动 |
+| 1 ✅ | B1（对话部分）：GLM 接入、SSE、错误映射。工具循环随第 5 步实现 | pytest 38 条；模拟上游的浏览器联调 |
+| 2 ✅ | F2（对话部分）：布局、对话区、流式渲染、停止、报错 | vitest 28 条；浏览器联调 41 项 |
+| 3 | B2 + B3：发现、校验、冲突，`GET /api/skills` | pytest |
+| 4 | B4：索引构建、token 估算、预算降级 | pytest；生成 200+ 个 skill 验证切换 |
+| 5 | B5：两个工具、路径防护、Agent 工具循环、`search_skills` | pytest（假客户端） |
+| 6 | B6：`POST /api/skills/reload` | pytest |
+| 7 | F1：侧边栏卡片、悬停浮层 | 浏览器 |
+| 8 | F2（剩余）：每轮展示加载了哪些 skill | 浏览器 |
+| 9 | F3：`/reload` 命令 | 浏览器 |
+| 10 | 联调、演示数据、README 定稿 | 真实 API Key 手测 |
 
 每一步完成后同步更新 README 里的运行命令和依赖。
 
-## 12. 待确认的决策
+## 12. 决策记录
 
-不改的项就按"默认方案"执行。
+以下决策没有收到修改意见，均按"默认方案"执行。
 
-| # | 决策 | 默认方案 | 备选 |
+| # | 决策 | 采用的方案 | 备选 |
 | --- | --- | --- | --- |
 | 1 | 后端框架 | FastAPI + Uvicorn | Flask、Django |
 | 2 | 包管理 | pip + requirements.txt；npm | uv；pnpm |
@@ -574,8 +595,10 @@ SSE 用 `fetch` + `ReadableStream` 读取（浏览器自带的 `EventSource` 只
 | 7 | 200 个以上的长度控制 | token 预算 + 三级降级，新增 `search_skills` 工具 | 只截断 description |
 | 8 | `/reload` 的实现位置 | 前端识别命令后调用 REST 接口 | 后端在对话流里处理命令 |
 | 9 | 会话状态 | 后端无状态，前端回传历史 | 后端保存会话 |
-| 10 | 默认模型 | `glm-5.3`（官方文档的默认模型），可用 `GLM_MODEL` 修改 | `glm-4.7-flash`（免费，工具调用的稳定性需要实测） |
+| 10 | 默认模型 | `glm-5.4`，可用 `GLM_MODEL` 修改 | `glm-5.3`（接口文档的默认模型）；`glm-4.7-flash`（免费，工具调用的稳定性需要实测） |
 | 11 | 同级同名的冲突 | 配置靠前的来源胜出，并告警 | 两个都判为加载失败 |
+| 12 | Agent 框架 | 不用 deepagents，自实现轻量循环 | deepagents，评估见第 14 节 |
+| 13 | 思考模式 | 默认开启，与接口默认值一致；`GLM_THINKING=disabled` 可关闭 | 默认关闭 |
 
 ## 13. 暂不实现
 
@@ -584,3 +607,14 @@ SSE 用 `fetch` + `ReadableStream` 读取（浏览器自带的 `EventSource` 只
 - 对话历史持久化
 - 点击卡片查看 skill 正文
 - 多会话管理
+
+## 14. 附：deepagents 评估结论
+
+2026-11-29 评估了 deepagents 0.7.43（读源码，未运行）。结论是不采用：
+
+- **内置的 SkillsMiddleware 不符合本项目需求**：只扫描来源目录下的一层子目录；校验宽松，单个 skill 解析失败只写日志，不返回给调用方；冲突按"后出现的来源覆盖先出现的"处理，不记录覆盖关系；没有 token 统计和预算控制；模型通过通用的 `read_file(path)` 读 skill，没有 `load_skill(name)` 这样的专用接口。
+- **默认自带的能力大多用不上**：文件工具、通用子代理、自动摘要都需要靠它 beta 阶段的 profile 机制裁掉；`system_prompt` 只接受静态字符串，动态注入要另写中间件。
+- **成本更高**：依赖约 70 个包（自写方案约 26 个），其中包含用不到的 anthropic 和 google-genai SDK。
+- **接入 GLM 有坑**：`model` 传 `"openai:模型名"` 这样的字符串会走 OpenAI 的 Responses API，必须传入 `ChatOpenAI` 实例并指定 `base_url`。
+
+本项目需要的只是"工具循环加流式事件"，自写只有几十行，所以维持第 3 节的选型。

@@ -1,0 +1,4 @@
+-r requirements.txt
+pytest==9.2.0
+# FastAPI 的 TestClient 和 openai SDK 都基于 httpx2
+httpx2==2.16.2
