@@ -29,3 +29,11 @@ export async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> 
   if (!response.ok) throw await toApiError(response)
   return (await response.json()) as T
 }
+
+/** 把异常转成给用户看的说明 */
+export function describeError(error: unknown): string {
+  if (error instanceof ApiError) return error.message
+  // fetch 在断网、跨域失败等情况下抛出 TypeError
+  if (error instanceof TypeError) return '无法连接后端服务，请确认后端已经启动'
+  return error instanceof Error ? error.message : '发生未知错误'
+}

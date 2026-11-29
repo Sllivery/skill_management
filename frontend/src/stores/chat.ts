@@ -1,18 +1,10 @@
 import { defineStore } from 'pinia'
 import { computed, reactive, ref } from 'vue'
-import { ApiError } from '../api/client'
+import { describeError } from '../api/client'
 import { fetchHealth, streamChat } from '../api/chat'
 import type { ChatEvent, ChatMessage, ChatMessageDto, HealthInfo } from '../types/chat'
 
 let nextId = 1
-
-/** 把异常转成给用户看的说明 */
-export function describeError(error: unknown): string {
-  if (error instanceof ApiError) return error.message
-  // fetch 在断网、跨域失败等情况下抛出 TypeError
-  if (error instanceof TypeError) return '无法连接后端服务，请确认后端已经启动'
-  return error instanceof Error ? error.message : '发生未知错误'
-}
 
 function applyEvent(reply: ChatMessage, event: ChatEvent): void {
   switch (event.type) {

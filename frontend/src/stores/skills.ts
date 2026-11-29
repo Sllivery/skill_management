@@ -1,0 +1,65 @@
+import { defineStore } from 'pinia'
+import { computed, ref } from 'vue'
+import { describeError } from '../api/client'
+import { fetchSkills } from '../api/skills'
+import type { Skill, SkillStatus, SkillsResponse } from '../types/skill'
+
+export interface SkillGroup {
+  status: SkillStatus
+  label: string
+  skills: Skill[]
+}
+
+/** 三个分组及其固定顺序 */
+const GROUPS: ReadonlyArray<{ status: SkillStatus; label: string }> = [
+  { status: 'ready', label: '已加载' },
+  { status: 'shadowed', label: '已覆盖' },
+  { status: 'error', label: '加载失败' },
+]
+
+function matches(skill: Skill, keyword: string): boolean {
+  return (
+    skill.name.toLowerCase().includes(keyword) ||
+    (skill.description ?? '').toLowerCase().includes(keyword)
+  )
+}
+
+export const useSkillsStore = defineStore('skills', () => {
+  const response = ref<SkillsResponse | null>(null)
+  const loading = ref(false)
+  const error = ref('')
+  const query = ref('')
+
+  const skills = computed(() => response.value?.skills ?? [])
+  const summary = computed(() => response.value?.summary ?? { ready: 0, shadowed: 0, error: 0 })
+  const warnings = computed(() => response.value?.warnings ?? [])
+  const total = computed(() => skills.value.length)
+
+  /** 按搜索词过滤后的 skill；搜索词匹配名称或描述，不区分大小写 */
+  const visible = computed(() => {
+    const keyword = query.value.trim().toLowerCase()
+    return keyword ? skills.value.filter((skill) => matches(skill, keyword)) : skills.value
+  })
+
+  const groups = computed<SkillGroup[]>(() =>
+    GROUPS.map((group) => ({
+      ...group,
+      skills: visible.value.filter((skill) => skill.status === group.status),
+    })),
+  )
+
+  async function load(): Promise<void> {
+    loading.value = true
+    error.value = ''
+    try {
+      response.value = await fetchSkills()
+    } catch (cause) {
+      // 刷新失败时保留上一次的列表，只在界面上提示
+      error.value = describeError(cause)
+    } finally {
+      loading.value = false
+    }
+  }
+
+  return { response, loading, error, query, skills, summary, warnings, total, visible, groups, load }
+})

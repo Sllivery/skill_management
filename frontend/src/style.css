@@ -12,6 +12,13 @@
   --warn: #8a5a00;
   --warn-soft: #fff6df;
   --code-bg: #f3f4f7;
+  /* skill 的三个级别 */
+  --level-company: #3554c7;
+  --level-company-bg: #e8edfc;
+  --level-team: #26773a;
+  --level-team-bg: #e2f4e7;
+  --level-personal: #a35a00;
+  --level-personal-bg: #fff0d6;
   --mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
 
   color-scheme: light dark;
@@ -45,6 +52,12 @@
     --warn: #e6b85c;
     --warn-soft: #3a301c;
     --code-bg: #232730;
+    --level-company: #a3b4ff;
+    --level-company-bg: #262d4d;
+    --level-team: #7bd392;
+    --level-team-bg: #1d3426;
+    --level-personal: #f2b45f;
+    --level-personal-bg: #3a2c14;
   }
 }
 
