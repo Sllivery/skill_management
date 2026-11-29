@@ -3,10 +3,11 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator
+from typing import Any
 
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
-from app.agent.client import LlmEvent
+from app.agent.client import LlmEvent, TextDelta
 from app.config import Settings
 
 
@@ -30,16 +31,29 @@ class IsolatedSettings(Settings):
         return (init_settings,)
 
 
+Step = LlmEvent | Exception
+
+
 class FakeClient:
-    """按脚本依次产出事件；脚本里的异常会在轮到它时抛出。"""
+    """按脚本产出事件的假模型客户端。
 
-    def __init__(self, script: list[LlmEvent | Exception]) -> None:
-        self._script = script
-        self.requests: list[list[dict[str, str]]] = []
+    script 是每一次模型调用各自的事件列表；只有一次调用时可以直接传这一轮的事件。
+    脚本里的异常会在轮到它时抛出。
+    """
 
-    async def stream(self, messages: list[dict[str, str]]) -> AsyncIterator[LlmEvent]:
+    def __init__(self, script: list[Step] | list[list[Step]]) -> None:
+        self.calls: list[list[Step]] = script if script and all(isinstance(item, list) for item in script) else [script]
+        self.requests: list[list[dict[str, Any]]] = []
+        self.tools: list[list[dict[str, Any]] | None] = []
+
+    async def stream(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
+    ) -> AsyncIterator[LlmEvent]:
         self.requests.append(messages)
-        for item in self._script:
+        self.tools.append(tools)
+        # 脚本用完之后模型不再调用工具，只回一段固定的文字
+        steps = self.calls[len(self.requests) - 1] if len(self.requests) <= len(self.calls) else [TextDelta("好的"), Finish("stop")]
+        for item in steps:
             if isinstance(item, Exception):
                 raise item
             yield item

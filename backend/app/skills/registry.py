@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 from app.config import SkillSource
+from app.schemas import SkillChanges
 from app.skills.frontmatter import FrontmatterError, parse_frontmatter
 from app.skills.index import IndexOptions, build_index
 from app.skills.models import (
@@ -148,6 +149,30 @@ def _resolve_conflicts(candidates: list[Skill]) -> tuple[list[Skill], list[Skill
                     f"{loser.source_dir} 被覆盖"
                 )
     return sorted(ready, key=lambda skill: skill.name), sorted(shadowed, key=lambda skill: skill.name), warnings
+
+
+def diff_snapshots(previous: SkillSnapshot, current: SkillSnapshot) -> SkillChanges:
+    """比较两次扫描的结果，按 skill 目录找出新增、移除和有变化的 skill。"""
+    def keyed(snapshot: SkillSnapshot) -> dict[str, Skill]:
+        # 校验失败的记录可能来自同一个目录（例如文件名大小写不对时），以最后一次为准
+        return {skill.source_dir: skill for skill in (*snapshot.skills, *snapshot.shadowed, *snapshot.errors)}
+
+    before, after = keyed(previous), keyed(current)
+    changes = SkillChanges(added=[], removed=[], updated=[])
+    for path, skill in after.items():
+        if path not in before:
+            changes.added.append(skill.name)
+        elif _signature(before[path]) != _signature(skill):
+            changes.updated.append(skill.name)
+    for path, skill in before.items():
+        if path not in after:
+            changes.removed.append(skill.name)
+    return changes
+
+
+def _signature(skill: Skill) -> tuple:
+    """用来判断一个 skill 有没有变化的特征。"""
+    return (skill.status, skill.description, skill.body, skill.error, tuple(skill.files), skill.overrides)
 
 
 class SkillRegistry:

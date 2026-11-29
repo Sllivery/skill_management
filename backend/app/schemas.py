@@ -75,3 +75,15 @@ class SkillsResponse(BaseModel):
     index: SkillIndexOut
     # 包含全部状态的 skill，按已加载、已覆盖、加载失败排列
     skills: list[SkillOut]
+
+
+class SkillChanges(BaseModel):
+    """重新加载之后，相比上一次有哪些 skill 被新增、移除或修改。"""
+
+    added: list[str]
+    removed: list[str]
+    updated: list[str]
+
+
+class ReloadSkillsResponse(SkillsResponse):
+    changes: SkillChanges

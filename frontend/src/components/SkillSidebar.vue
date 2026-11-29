@@ -2,10 +2,12 @@
 import { ref } from 'vue'
 import SkillCard from './SkillCard.vue'
 import SkillTooltip from './SkillTooltip.vue'
+import { useChatStore } from '../stores/chat'
 import { useSkillsStore } from '../stores/skills'
 import { skillKey, type Skill, type SkillStatus } from '../types/skill'
 
 const skills = useSkillsStore()
+const chat = useChatStore()
 
 // 分组里的卡片超过这个数量时，才跳过屏幕外卡片的渲染。
 // 数量少时不启用：被跳过渲染的内容对页内查找和读屏软件不可见
@@ -38,6 +40,11 @@ function countLabel(status: SkillStatus, matched: number): string {
   return `${matched} / ${skills.summary[status]}`
 }
 
+/** 重新扫描 skill 目录。和输入框里的 /reload 是同一个动作，共用同一套提示文字 */
+async function reload(): Promise<void> {
+  await chat.runCommand('/reload')
+}
+
 const indexTitle =
   '每个已加载的 skill 以「名字 + 描述」的形式注入到 prompt。' +
   'token 数是本地估算值，超出预算时只注入名字，再超出则不注入。'
@@ -50,11 +57,11 @@ const indexTitle =
       <button
         class="btn btn--small"
         type="button"
-        title="重新获取列表（不会重新扫描目录）"
-        :disabled="skills.loading"
-        @click="skills.load()"
+        title="重新扫描 skill 目录（等同于在输入框里执行 /reload）"
+        :disabled="skills.reloading"
+        @click="reload"
       >
-        {{ skills.loading ? '加载中…' : '刷新' }}
+        {{ skills.reloading ? '扫描中…' : '重新扫描' }}
       </button>
     </header>
 
@@ -89,7 +96,7 @@ const indexTitle =
       </div>
 
       <p v-else-if="skills.total === 0" class="sidebar__note">
-        没有找到 skill。在 skills/ 目录下添加 SKILL.md 后重启后端。
+        没有找到 skill。在 skills/ 目录下添加 SKILL.md 后点"重新扫描"。
       </p>
 
       <p v-else-if="skills.visible.length === 0" class="sidebar__note">
@@ -117,6 +124,7 @@ const indexTitle =
               v-for="skill in group.skills"
               :key="skillKey(skill)"
               :skill="skill"
+              :used="chat.loadedSkillNames.has(skill.name)"
               @hover="show(skill, $event)"
               @leave="hide"
             />

@@ -2,7 +2,7 @@
 
 技能管理 Agent（面试笔试项目），前后端分离架构。后端扫描并管理项目中的 skill，把它们提供给 GLM 模型按需加载；前端提供 skill 侧边栏和模型对话框。
 
-> 当前进度：已完成对话功能（流式输出、多轮对话、停止生成、报错提示），Skill 的发现、校验和同名冲突处理，侧边栏里的 Skill 列表，以及把 skill 的名字和描述注入 prompt 并统计 token 占用。尚未实现：`load_skill`、`read_skill_file` 等工具（模型目前只知道有哪些 skill，还不能读取正文）、`/reload`。
+> 功能已全部实现，并在真实模型（`glm-5.3-flash`）上联调通过：Skill 的发现、校验和同名冲突处理，注入 prompt 与 token 统计，`load_skill` / `read_skill_file` / `search_skills` 三个工具，`/reload` 热更新，以及侧边栏和对话区的全部展示。
 
 | 层级 | 技术 | 版本要求 |
 | --- | --- | --- |
@@ -123,7 +123,26 @@ npm run build       # 生产构建
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/health` | 健康检查，附带当前使用的模型和是否配置了 Key |
-| GET | `/api/skills` | 全量 skill 列表，包含已加载、被覆盖、加载失败三种，以及每条失败的原因 |
-| POST | `/api/chat` | 对话，以 SSE 流式返回回复 |
+| GET | `/api/skills` | 全量 skill 列表，包含已加载、被覆盖、加载失败三种，每条失败的原因，以及索引的 token 占用 |
+| POST | `/api/skills/reload` | 重新扫描 skill 目录，返回新的列表和相比上一次新增、移除、修改了哪些 skill |
+| POST | `/api/chat` | 对话，以 SSE 流式返回回复、工具调用的过程和这一轮加载了哪些 skill |
 
 交互式接口文档在 http://127.0.0.1:8000/docs 。
+
+## 4. Agent 如何使用 skill
+
+每轮对话开始时，后端把**已加载**的 skill 以"名字 + 描述"的形式注入 system prompt，并给模型三个工具：
+
+| 工具 | 作用 |
+| --- | --- |
+| `load_skill(name)` | 读取一个 skill 的正文。模型判断任务与某个 skill 相关时先调用它 |
+| `read_skill_file(name, path)` | 读取 skill 正文引用的其它文件，例如 `references/`、`templates/` 下的文件。`path` 只能是 skill 目录内的相对路径，`..`、绝对路径、指向目录外的软链接都会被拒绝 |
+| `search_skills(query)` | 按关键词查找 skill。skill 太多、prompt 里只放了名字时，模型先用它了解用途 |
+
+被覆盖的、校验失败的 skill 不会提供给模型。一轮对话里最多执行 8 轮工具调用，之后模型必须给出回答。
+
+## 5. 界面
+
+- **左侧栏**：skill 按"已加载 / 已覆盖 / 加载失败"分组，可搜索。鼠标悬停显示来源目录、是否被覆盖、token 占用、加载状态。本次会话里被模型读取过的 skill 会高亮。
+- **右侧对话区**：流式显示回复。生成过程中能看到模型正在调用哪个工具；每轮回复下方固定显示"本轮加载的 skill"。
+- **`/reload` 命令**：在输入框里输入 `/reload`（或点侧边栏的"重新扫描"），改完 skill 文件后不用重启后端。正在进行的那一轮对话不受影响，下一轮使用新的 skill。

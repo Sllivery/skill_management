@@ -42,6 +42,13 @@ export interface SkillIndexInfo {
   skill_count: number
 }
 
+/** 重新加载之后，相比上一次有哪些 skill 被新增、移除或修改 */
+export interface SkillChanges {
+  added: string[]
+  removed: string[]
+  updated: string[]
+}
+
 export interface SkillsResponse {
   loaded_at: string
   summary: SkillsSummary
@@ -50,6 +57,8 @@ export interface SkillsResponse {
   index: SkillIndexInfo
   /** 按已加载、已覆盖、加载失败排列，各组内按名字排序 */
   skills: Skill[]
+  /** 只有 POST /api/skills/reload 的响应里才有 */
+  changes?: SkillChanges
 }
 
 export const LEVEL_LABELS: Record<SkillLevel, string> = {

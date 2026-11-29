@@ -5,6 +5,8 @@ import type { ChatEvent, ChatMessageDto, HealthInfo } from '../types/chat'
 const KNOWN_EVENTS = new Set<string>([
   'turn_start',
   'reasoning',
+  'tool_call',
+  'skill_loaded',
   'delta',
   'usage',
   'turn_end',

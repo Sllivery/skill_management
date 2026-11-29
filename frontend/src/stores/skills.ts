@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { describeError } from '../api/client'
-import { fetchSkills } from '../api/skills'
+import { fetchSkills, reloadSkills } from '../api/skills'
 import { INDEX_MODE_LABELS, type Skill, type SkillStatus, type SkillIndexInfo, type SkillsResponse } from '../types/skill'
 
 export interface SkillGroup {
@@ -62,6 +62,25 @@ export const useSkillsStore = defineStore('skills', () => {
     }
   }
 
+  /** 重新加载中 */
+  const reloading = ref(false)
+
+  async function reload(): Promise<SkillsResponse> {
+    reloading.value = true
+    error.value = ''
+    try {
+      // 重新扫描失败时抛出异常，由调用方决定怎么提示；上一次的列表保留
+      const result = await reloadSkills()
+      response.value = result
+      return result
+    } catch (cause) {
+      error.value = describeError(cause)
+      throw cause
+    } finally {
+      reloading.value = false
+    }
+  }
+
   /** 侧边栏顶部显示的索引占用说明 */
   const indexSummary = computed(() => {
     const info = index.value
@@ -81,6 +100,7 @@ export const useSkillsStore = defineStore('skills', () => {
   return {
     response,
     loading,
+    reloading,
     error,
     query,
     skills,
@@ -93,5 +113,6 @@ export const useSkillsStore = defineStore('skills', () => {
     visible,
     groups,
     load,
+    reload,
   }
 })

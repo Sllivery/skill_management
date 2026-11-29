@@ -6,7 +6,7 @@ from collections.abc import Callable
 import httpx2
 import pytest
 
-from app.agent.client import Finish, GlmClient, LlmError, ReasoningDelta, TextDelta, Usage
+from app.agent.client import Finish, GlmClient, LlmError, ReasoningDelta, TextDelta, ToolCall, ToolCalls, Usage
 from tests.fakes import collect, make_settings
 
 MESSAGES = [{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}]
@@ -202,3 +202,112 @@ def test_timeout():
     with pytest.raises(LlmError) as info:
         collect(make_client(handler).stream(MESSAGES))
     assert info.value.code == "timeout"
+
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "load_skill",
+            "description": "加载一个 skill",
+            "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
+        },
+    }
+]
+
+
+def tool_chunk(index=0, id=None, name=None, arguments=None, finish=None) -> dict:
+    """流里带 tool_calls 的一个数据块。智谱通常一次给全，这里允许拆开来测拼接。"""
+    call: dict = {"index": index, "type": "function"}
+    if id is not None:
+        call["id"] = id
+    function = {}
+    if name is not None:
+        function["name"] = name
+    if arguments is not None:
+        function["arguments"] = arguments
+    if function:
+        call["function"] = function
+    return {"id": "c1", "choices": [{"index": 0, "delta": {"tool_calls": [call]}, "finish_reason": finish}]}
+
+
+def test_tools_are_sent_with_the_request():
+    captured = {}
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        captured["body"] = json.loads(request.content)
+        return sse_response(delta(content="ok", finish="stop"))
+
+    collect(make_client(handler).stream(MESSAGES, TOOLS))
+
+    assert captured["body"]["tools"] == TOOLS
+
+
+def test_tools_are_left_out_when_none_are_given():
+    captured = {}
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        captured["body"] = json.loads(request.content)
+        return sse_response(delta(content="ok", finish="stop"))
+
+    collect(make_client(handler).stream(MESSAGES))
+
+    assert "tools" not in captured["body"]
+
+
+def test_tool_calls_are_assembled_from_streamed_pieces():
+    client = make_client(
+        lambda request: sse_response(
+            tool_chunk(id="call_1", name="load_", arguments=""),
+            tool_chunk(name="skill", arguments='{"na'),
+            tool_chunk(arguments='me": "a"}', finish="tool_calls"),
+            USAGE_CHUNK,
+        )
+    )
+
+    events = collect(client.stream(MESSAGES, TOOLS))
+
+    assert events == [
+        Finish("tool_calls"),
+        Usage(12, 3, 15),
+        ToolCalls([ToolCall(id="call_1", name="load_skill", arguments='{"name": "a"}')]),
+    ]
+
+
+def test_parallel_tool_calls_are_kept_apart():
+    both = {
+        "id": "c1",
+        "choices": [
+            {
+                "index": 0,
+                "delta": {
+                    "tool_calls": [
+                        {"index": 1, "id": "call_b", "type": "function", "function": {"name": "search_skills", "arguments": '{"query":"x"}'}},
+                        {"index": 0, "id": "call_a", "type": "function", "function": {"name": "load_skill", "arguments": '{"name":"a"}'}},
+                    ]
+                },
+                "finish_reason": "tool_calls",
+            }
+        ],
+    }
+
+    events = collect(make_client(lambda request: sse_response(both)).stream(MESSAGES, TOOLS))
+
+    [calls] = [event for event in events if isinstance(event, ToolCalls)]
+    assert calls.calls == [
+        ToolCall(id="call_a", name="load_skill", arguments='{"name":"a"}'),
+        ToolCall(id="call_b", name="search_skills", arguments='{"query":"x"}'),
+    ]
+
+
+def test_missing_call_ids_are_generated():
+    client = make_client(lambda request: sse_response(tool_chunk(name="load_skill", arguments='{"name":"x"}')))
+
+    events = collect(client.stream(MESSAGES, TOOLS))
+
+    assert events[-1] == ToolCalls([ToolCall(id="call_0", name="load_skill", arguments='{"name":"x"}')])
+
+
+def test_no_tool_calls_event_without_tool_calls():
+    client = make_client(lambda request: sse_response(delta(content="ok", finish="stop")))
+
+    assert not [event for event in collect(client.stream(MESSAGES, TOOLS)) if isinstance(event, ToolCalls)]

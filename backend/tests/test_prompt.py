@@ -55,17 +55,21 @@ def test_without_skills_the_system_prompt_is_just_the_base_prompt():
 def test_full_index_is_appended_after_the_rules():
     prompt = build_system_prompt(index_of())
 
-    assert prompt.startswith(BASE_SYSTEM_PROMPT + "\n\n## 可用的 skill\n")
+    assert prompt.startswith(BASE_SYSTEM_PROMPT + "\n\n## 技能使用规则\n")
     assert prompt.endswith("<skills>\n- a-skill: 描述\n</skills>")
-    # 还没有 load_skill 工具，必须明确告诉模型不能假装读过正文
-    assert "不要声称已经读取或执行了某个 skill" in prompt
-    assert "load_skill" not in prompt
+    # 索引里只有名字和描述，所以要求模型先读正文再执行
+    assert "先调用 load_skill(name) 读取它的正文，再按正文执行" in prompt
+    assert "read_skill_file(name, path)" in prompt
+    # 全量模式下描述都在，不需要再搜索
+    assert "search_skills" not in prompt
 
 
 def test_compact_index_uses_its_own_rules():
     prompt = build_system_prompt(index_of(IndexMode.COMPACT, "<skills>\n- 团队级: a-skill\n</skills>"))
 
     assert "只列出了名字" in prompt
+    # 只有名字时，先搜索了解描述，再加载正文
+    assert prompt.index("search_skills(query)") < prompt.index("load_skill(name)")
     assert prompt.endswith("<skills>\n- 团队级: a-skill\n</skills>")
 
 
@@ -73,4 +77,5 @@ def test_retrieval_index_has_no_list_and_states_the_count():
     prompt = build_system_prompt(index_of(IndexMode.RETRIEVAL, text="", skill_count=120))
 
     assert "<skills>" not in prompt
-    assert "当前加载了 120 个 skill，数量太多，这里没有列出" in prompt
+    assert "当前加载了 120 个 skill，数量太多，下方没有列出" in prompt
+    assert prompt.index("search_skills(query)") < prompt.index("load_skill(name)")

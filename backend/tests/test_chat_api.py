@@ -1,7 +1,9 @@
 from pathlib import Path
 from types import SimpleNamespace
 
-from app.agent.client import Finish, LlmError, TextDelta, Usage
+import json
+
+from app.agent.client import Finish, LlmError, TextDelta, ToolCall, ToolCalls, Usage
 from app.agent.prompt import BASE_SYSTEM_PROMPT
 from app.api.chat import get_llm_client
 from app.skills.models import SkillLevel
@@ -62,7 +64,7 @@ def test_reply_is_streamed_as_sse_events():
     assert events[1][1] == {"content": "你"}
     assert events[2][1] == {"content": "好"}
     assert events[3][1] == {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
-    assert events[4][1] == {"finish_reason": "stop"}
+    assert events[4][1] == {"finish_reason": "stop", "skills": [], "tool_rounds": 0}
 
 
 def test_upstream_error_is_sent_as_an_error_event():
@@ -129,3 +131,28 @@ def test_without_scanned_skills_no_index_is_injected():
     assert data["index_mode"] == "full"
     assert data["index_tokens"] == 0
     assert fake.requests[0][0]["content"] == BASE_SYSTEM_PROMPT
+
+def test_tool_calls_are_streamed_as_events(tmp_path: Path):
+    write_level_skill(tmp_path, SkillLevel.TEAM, "outline", body="# 大纲正文")
+    script = [
+        [ToolCalls([ToolCall("call_1", "load_skill", '{"name": "outline"}')]), Finish("tool_calls")],
+        [TextDelta("回答"), Usage(150, 20, 170), Finish("stop")],
+    ]
+    fake = FakeClient(script)
+
+    with make_test_client(make_settings(skill_sources=sources(tmp_path)), fake) as client:
+        _, raw = ask(client)
+
+    events = parse_sse(raw)
+    assert [name for name, _ in events] == ["turn_start", "tool_call", "skill_loaded", "delta", "usage", "turn_end"]
+    assert events[1][1] == {"call_id": "call_1", "tool": "load_skill", "arguments": {"name": "outline"}}
+    assert events[2][1] == {"name": "outline", "via": "load_skill", "path": None, "ok": True}
+    assert events[3][1] == {"content": "回答"}
+    assert events[4][1] == {"prompt_tokens": 150, "completion_tokens": 20, "total_tokens": 170}
+    assert events[5][1] == {
+        "finish_reason": "stop",
+        "skills": [{"name": "outline", "via": "load_skill", "path": None, "ok": True}],
+        "tool_rounds": 1,
+    }
+    # 工具的结果回传给了模型
+    assert json.loads(fake.requests[1][-1]["content"])["content"] == "# 大纲正文"

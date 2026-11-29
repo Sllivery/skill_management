@@ -1,6 +1,6 @@
 # skill_management 设计文档
 
-> 状态：**实施中** · 2026-11-29
+> 状态：**已全部实现并联调通过** · 2026-11-29
 >
 > 本文是设计基线，实现中如有调整，同步更新本文与 [README](../README.md)。第 12 节的决策没有收到修改意见，均按默认方案执行。当前进度见第 11 节。
 
@@ -286,7 +286,7 @@ messages = [system_prompt(snapshot.index)] + history + [user_message]
 
 思考模式默认开启，与接口的默认值一致。开启时，上游流里的 `reasoning_content` 会转成 `reasoning` 事件推给前端，与正文分开存放，界面折叠显示。需要更快的响应可以设置 `GLM_THINKING=disabled`。
 
-当前进度：`AgentRunner` 已实现"调用模型 → 转发事件"这一段，system prompt 里已经带上 skill 索引；上面的工具循环随 B5 一起实现。在工具接入之前，system prompt 只列出清单，并明确告诉模型不能声称读过某个 skill 的正文，免得它编造；B5 接入后再改成"先调用 `load_skill`"。
+工具循环已按上面的流程实现。system prompt 里带着 skill 索引和使用规则，要求模型在任务与某个 skill 匹配时先调用 `load_skill`。没有任何已加载的 skill 时不注册工具，prompt 里也没有 skill 这一段。
 
 错误处理（`code` 是 `error` 事件里的字段）：
 
@@ -303,7 +303,7 @@ messages = [system_prompt(snapshot.index)] + history + [user_message]
 | `finish_reason = sensitive` | `content_filtered`：内容触发安全审核 |
 | `finish_reason = network_error` | `upstream_error`：模型推理异常 |
 | `finish_reason = model_context_window_exceeded` | `context_exceeded`：对话超出上下文窗口 |
-| 工具轮数达到上限 | 随 B5 实现 |
+| 工具轮数达到上限 | `too_many_tool_calls`：本轮调用工具的次数过多，已停止 |
 
 ### 5.3 Skill 发现与校验（B2）
 
@@ -312,7 +312,7 @@ scan(sources)            → [候选文件]
 parse_and_validate(file) → Skill 或 SkillError
 ```
 
-- 启动时扫描一次，之后只在 `/reload` 时重新扫描（`/reload` 随 B6 实现）。
+- 启动时扫描一次，之后只在 `/reload` 时重新扫描。
 - 扫描在线程池中执行，不阻塞事件循环；完成后生成新的快照并整体替换，读取方不会看到扫描到一半的状态。
 - 启动时没有任何可用 skill 也不报错退出，只是侧边栏为空或显示错误。
 - 一个文件只报告第一条不合格的规则，报错文字直接面向写 skill 的人。
@@ -371,7 +371,7 @@ parse_and_validate(file) → Skill 或 SkillError
 
 - 正文永远不进入 system prompt，只通过 `load_skill` 按需读取。
 - 索引里单条 description 最多保留 200 字符，超出截断并加 `…`；完整描述仍在 `SKILL.md` 里。
-- 新增工具 `search_skills(query)`：对 name 和完整 description 做关键词检索（中文按两字一组切分，无外部依赖），返回最相关的前 10 个。精简和检索模式下，system prompt 会明确提示模型"先 `search_skills` 了解用途，再 `load_skill` 读取正文"。这个工具随 B5 实现；在那之前，这两种模式下模型只知道有这些 skill，无法查询它们的描述。
+- 新增工具 `search_skills(query)`：对 name 和完整 description 做关键词检索（中文按两字一组切分，无外部依赖），返回最相关的前 10 个。精简和检索模式下，system prompt 会明确提示模型"先 `search_skills` 了解用途，再 `load_skill` 读取正文"。没有加载任何 skill 时，三个工具都不注册。
 - 侧边栏顶部显示当前索引模式和占用，例如"精简模式 · 1,240 / 8,000 tokens"。
 
 没有选的两种做法：
@@ -405,7 +405,7 @@ parse_and_validate(file) → Skill 或 SkillError
 | --- | --- | --- |
 | GET | `/api/health` | 健康检查 |
 | GET | `/api/skills` | 全量 skill 列表（含已覆盖、失败）、告警，以及索引的模式和 token 占用 |
-| POST | `/api/skills/reload` | 重新扫描（B6） |
+| POST | `/api/skills/reload` | 重新扫描。返回与 `GET /api/skills` 相同的结构，外加 `changes: {added, removed, updated}` |
 | POST | `/api/chat` | 对话，SSE 流式返回 |
 
 **`GET /api/skills` 响应示例**
@@ -482,12 +482,14 @@ parse_and_validate(file) → Skill 或 SkillError
 | --- | --- | --- |
 | `turn_start` | `{turn_id, skill_count, index_mode, index_tokens}`：这一轮注入的 skill 个数、索引模式和索引的估算 token 数 | 开始处理本轮 |
 | `reasoning` | `{content}` | 思考过程的增量，只在开启思考模式时出现 |
+| `tool_call` | `{call_id, tool, arguments}` | 模型发起一次工具调用，`arguments` 是解析后的参数对象 |
+| `skill_loaded` | `{name, via, path, ok}`：`via` 为 `load_skill` 或 `read_skill_file`，`path` 只有读文件时才有，`ok` 表示是否成功 | 工具执行完毕。`search_skills` 不针对单个 skill，不产生这个事件 |
 | `delta` | `{content}` | 回复文本增量 |
-| `usage` | `{prompt_tokens, completion_tokens, total_tokens}` | 上游返回了 `usage` 时 |
-| `turn_end` | `{finish_reason}`。`skills`、`tool_rounds` 随 B5 加入 | 本轮正常结束 |
+| `usage` | `{prompt_tokens, completion_tokens, total_tokens}`：一轮里多次调用模型的用量之和 | 本轮结束前发一次 |
+| `turn_end` | `{finish_reason, skills: [{name, via, path, ok}], tool_rounds}` | 本轮正常结束 |
 | `error` | `{code, message}` | 出错，之后流结束 |
 
-`tool_call`、`skill_loaded` 两个事件随 B5 加入。前端会忽略不认识的事件，后端可以先加新事件。
+工具调用的轮数达到上限时，以 `error` 事件结束，`code` 为 `too_many_tool_calls`。前端会忽略不认识的事件，后端可以先加新事件。
 
 参数校验失败等在开流前就能发现的错误，直接返回 HTTP 4xx。
 
@@ -515,7 +517,7 @@ parse_and_validate(file) → Skill 或 SkillError
 
 - 顶部：标题、刷新按钮、搜索框、三种状态的数量、索引的模式和 token 占用（一行说明加一条预算占用条），以及后端返回的告警。
 - 分组："已加载"默认展开，"已覆盖"和"加载失败"默认折叠，点击切换。搜索匹配名称或描述（不区分大小写）；搜索时组标题显示"匹配数 / 总数"，没有匹配项的分组不显示。
-- 卡片：name、级别标签（公司级 / 团队级 / 个人级）、description（最多 3 行）。`ready` 为正常样式，覆盖了同名 skill 的注明"覆盖了 N 个同名 skill"；`shadowed` 置灰并注明被哪一级覆盖；`error` 红色边框并显示报错摘要。"本会话正文已被读取"的高亮随 B5 加入。
+- 卡片：name、级别标签（公司级 / 团队级 / 个人级）、description（最多 3 行）。`ready` 为正常样式，覆盖了同名 skill 的注明"覆盖了 N 个同名 skill"；`shadowed` 置灰并注明被哪一级覆盖；`error` 红色边框并显示报错摘要。本次会话里被模型读取过正文或引用文件的 skill，卡片左侧加一条高亮边并注明"本次会话已读取"。
 - 悬停浮层：来源目录（绝对路径）、级别、是否被覆盖（被谁覆盖、覆盖了谁）、token 占用（索引 / 正文）、加载状态、引用文件。浮层挂到页面 body 上、按视口坐标定位，不会被侧边栏的滚动区域裁切；贴近窗口底部时自动上移。鼠标停稳 120 毫秒后才出现，避免快速划过时闪烁。
 - token 占用：已加载的 skill 显示"索引 N · 正文 M tokens"；被覆盖的没有被注入，显示"未注入 · 正文 M tokens"；加载失败的显示"—"。
 - 各种状态都有提示：加载中、后端不可用（显示原因和重试按钮，重试成功后恢复）、列表为空、搜索无结果。刷新失败时保留上一次的列表。
@@ -524,9 +526,10 @@ parse_and_validate(file) → Skill 或 SkillError
 ### 7.3 对话区（F2）
 
 - 消息类型：用户气泡、助手气泡（Markdown 渲染）、系统提示（命令结果、错误）。
-- 生成过程中显示工具调用步骤，例如"正在加载 skill：api-design"，以及流式输出的正文。
-- 每轮结束后，在助手消息下方固定显示"本轮加载的 skill"标签，数据来自 `turn_end.skills`；同时显示"索引注入 N 个 skill · 约 X tokens"和真实的 `prompt_tokens`。本轮没有加载任何 skill 时显示"本轮未加载 skill"。
-- 输入框：Enter 发送，Shift+Enter 换行；生成过程中可以停止。
+- 生成过程中显示工具调用的步骤，例如"加载 skill api-design""读取文件 api-design · references/style.md"，并标出"执行中"；此时工具过程默认展开，结束后收起，可以点开查看。
+- 每轮结束后，在助手消息下方固定显示"本轮加载的 skill"标签，数据来自 `turn_end.skills`；同一个 skill 的正文和引用文件分成两个标签，加载失败的标为"（失败）"。同时显示"注入 N 个 skill · 索引约 X tokens"和真实的 `prompt_tokens`。本轮没有加载任何 skill 时不显示标签。
+- 一轮在结果返回前被停止或被安全拦截时，还没有结果的工具步骤标为"已中断，没有结果"。
+- 输入框：Enter 发送，Shift+Enter 换行；生成过程中可以停止。输入 `/` 时提示可用的命令。
 - 对话历史保存在前端内存中，刷新页面会丢失。
 
 ### 7.4 /reload 命令（F3）
@@ -612,14 +615,23 @@ SSE 用 `fetch` + `ReadableStream` 读取（浏览器自带的 `EventSource` 只
 | 2 ✅ | F2（对话部分）：布局、对话区、流式渲染、停止、报错 | vitest 28 条；浏览器联调 41 项 |
 | 3 ✅ | B2 + B3：发现、校验、冲突，`GET /api/skills` | pytest 53 条；用仓库里的真实样例验证 |
 | 4 ✅ | B4：索引构建、token 估算、预算降级、注入 system prompt | pytest 29 条；对照智谱分词接口校准；一次真实对话验证 |
-| 5 | B5：两个工具、路径防护、Agent 工具循环、`search_skills` | pytest（假客户端） |
-| 6 | B6：`POST /api/skills/reload` | pytest |
-| 7 ✅ | F1：侧边栏卡片、悬停浮层（提前到 B4 之前完成） | vitest 8 条；浏览器联调 49 项，其中后端暂时给不出的场景用模拟响应验证 |
-| 8 | F2（剩余）：每轮展示加载了哪些 skill | 浏览器 |
-| 9 | F3：`/reload` 命令 | 浏览器 |
-| 10 | 联调、演示数据、README 定稿 | 真实 API Key 手测 |
+| 5 ✅ | B5：三个工具、路径防护、Agent 工具循环 | pytest：工具 27 条、路径检查 26 条，另有客户端拼接工具调用、runner 循环等用例；真实模型验证了"加载正文""加载正文后读引用文件""无关问题不调用工具"三种行为 |
+| 6 ✅ | B6：`POST /api/skills/reload`，带新增 / 移除 / 修改的对比 | pytest 3 条 |
+| 7 ✅ | F1：侧边栏卡片、悬停浮层（提前到 B4 之前完成） | vitest 11 条；浏览器联调 59 项，其中后端暂时给不出的场景用模拟响应验证 |
+| 8 ✅ | F2（剩余）：工具调用过程、每轮加载的 skill、侧边栏高亮 | vitest：对话 store 25 条；浏览器联调 52 项（模拟 SSE） |
+| 9 ✅ | F3：`/reload` 命令，侧边栏"重新扫描"按钮与之共用同一动作 | vitest：命令注册表 8 条；浏览器联调 |
+| 10 ✅ | 联调、README 定稿 | 浏览器里走通"页面 → 后端 → 模型 → 工具 → 回复"的真实链路 |
 
-每一步完成后同步更新 README 里的运行命令和依赖。
+最终数字：后端 pytest 200 条，前端 vitest 58 条，累计浏览器联调 152 项（对话 41、侧边栏 59、工具与热更新 52）。
+
+### 11.1 实现中和设计不一样的地方
+
+- **token 估算公式**换成了按四类字符分别计价，见 5.5。
+- **只对超过 100 张卡片的分组启用 `content-visibility`**，见 7.2。
+- **精简模式不一定比全量短**：只有一两个 skill 时，精简模式带着级别标签反而更长，这种情况会直接落到检索模式。
+- **`/reload` 命令的识别规则**：只有整条输入恰好是 `/命令名` 时才当命令。`/reload 并解释一下`这样的输入是在跟模型说话，照常发送；只输入一个 `/` 时什么都不做。
+- **工具步骤有第四种状态"已中断"**：一轮在结果返回前被停止或被安全拦截时，这一步不会再有结果，界面标为"已中断，没有结果"，而不是"失败"。
+- **search_skills 那一步靠 `turn_end` 收尾**：它不针对单个 skill，后端不会为它发 `skill_loaded`。
 
 ## 12. 决策记录
 
@@ -643,7 +655,7 @@ SSE 用 `fetch` + `ReadableStream` 读取（浏览器自带的 `EventSource` 只
 
 ## 13. 暂不实现
 
-- 文件变更后自动热更新（首期只做手动 `/reload`）
+- 文件变更后自动热更新（现在需要手动执行 `/reload`）
 - 向量检索，或按当前问题的相关度只注入 Top-K
 - 对话历史持久化
 - 点击卡片查看 skill 正文

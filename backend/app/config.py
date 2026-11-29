@@ -56,6 +56,12 @@ class Settings(BaseSettings):
     skill_index_token_budget: int = 8000
     # 索引里单条 description 最多保留的字符数
     skill_index_desc_max_chars: int = 200
+    # 一轮对话里最多执行多少轮工具调用，之后模型必须给出回答
+    max_tool_rounds: int = 8
+    # read_skill_file 能读取的文件大小上限（字节）
+    skill_file_max_bytes: int = 204800
+    # 单次工具返回给模型的内容最多多少个字符，超出截断
+    tool_result_max_chars: int = 20000
 
     @property
     def api_key_configured(self) -> bool:

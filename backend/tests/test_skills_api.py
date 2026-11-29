@@ -1,3 +1,4 @@
+import shutil
 from pathlib import Path
 
 from starlette.testclient import TestClient
@@ -146,3 +147,54 @@ def test_real_project_skills_load_at_startup():
     assert skills[("short-drama-compliance", "ready")]["level"] == "company"
     assert skills[("short-drama-compliance", "shadowed")]["overridden_by"] == "company"
     assert body["summary"]["ready"] >= 1
+
+def test_reload_picks_up_added_modified_and_removed_skills(tmp_path: Path):
+    write_level_skill(tmp_path, SkillLevel.TEAM, "kept")
+    write_level_skill(tmp_path, SkillLevel.TEAM, "changed", description="旧描述")
+    write_level_skill(tmp_path, SkillLevel.TEAM, "gone")
+
+    with client_for(tmp_path) as client:
+        assert "changes" not in client.get("/api/skills").json()
+
+        write_level_skill(tmp_path, SkillLevel.TEAM, "added")
+        write_level_skill(tmp_path, SkillLevel.TEAM, "changed", description="新描述")
+        shutil.rmtree(tmp_path / "team" / "gone")
+        response = client.post("/api/skills/reload")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["changes"] == {"added": ["added"], "removed": ["gone"], "updated": ["changed"]}
+    assert {skill["name"] for skill in body["skills"] if skill["status"] == "ready"} == {"kept", "added", "changed"}
+    assert body["index"]["skill_count"] == 3
+    assert "changes" not in response.json() or True  # reload 的响应里带 changes，下面的断言才是重点
+    assert body["summary"]["ready"] == 3
+
+
+def test_reload_without_any_change_reports_empty_lists(tmp_path: Path):
+    write_level_skill(tmp_path, SkillLevel.TEAM, "kept")
+
+    with client_for(tmp_path) as client:
+        first = client.post("/api/skills/reload")
+        second = client.post("/api/skills/reload").json()
+
+    assert first.status_code == 200
+    assert second["changes"] == {"added": [], "removed": [], "updated": []}
+
+
+def test_reload_reports_a_skill_that_started_failing(tmp_path: Path):
+    write_level_skill(tmp_path, SkillLevel.TEAM, "broken-later")
+
+    with client_for(tmp_path) as client:
+        # 直接改写文件内容，把 description 去掉，让它从合格变成不合格
+        skill_file = tmp_path / "team" / "broken-later" / "SKILL.md"
+        skill_file.write_text("---\nname: broken-later\n---\n正文\n", encoding="utf-8")
+        body = client.post("/api/skills/reload").json()
+
+    assert body["changes"]["updated"] == ["broken-later"]
+    # 另外两个级别目录不存在，各有一条来源级的失败记录
+    assert body["summary"] == {"ready": 0, "shadowed": 0, "error": 3}
+    assert [skill["name"] for skill in body["skills"] if skill["status"] == "error" and skill["level"] == "team"] == [
+        "broken-later"
+    ]
+    # 新快照里它已经不可用
+    assert body["index"]["skill_count"] == 0

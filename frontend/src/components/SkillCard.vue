@@ -2,7 +2,11 @@
 import { computed } from 'vue'
 import { LEVEL_LABELS, type Skill } from '../types/skill'
 
-const props = defineProps<{ skill: Skill }>()
+const props = defineProps<{
+  skill: Skill
+  /** 本次会话里 agent 读过它的正文或引用文件 */
+  used?: boolean
+}>()
 // 把鼠标所在的卡片一并带出去，悬停浮层据此定位
 const emit = defineEmits<{ hover: [element: HTMLElement]; leave: [] }>()
 
@@ -20,7 +24,11 @@ const overrideNote = computed(() => {
 <template>
   <li
     class="skill-card"
-    :class="[`skill-card--${skill.status}`, `skill-card--${skill.level}`]"
+    :class="[
+      `skill-card--${skill.status}`,
+      `skill-card--${skill.level}`,
+      { 'skill-card--used': used && skill.status === 'ready' },
+    ]"
     @mouseenter="emit('hover', $event.currentTarget as HTMLElement)"
     @mouseleave="emit('leave')"
   >
@@ -32,7 +40,10 @@ const overrideNote = computed(() => {
       {{ skill.error }}
     </p>
     <p v-else class="skill-card__desc">{{ skill.description }}</p>
-    <span v-if="overrideNote" class="skill-card__note">{{ overrideNote }}</span>
+    <div v-if="overrideNote || (used && skill.status === 'ready')" class="skill-card__notes">
+      <span v-if="used && skill.status === 'ready'" class="skill-card__used">本次会话已读取</span>
+      <span v-if="overrideNote" class="skill-card__note">{{ overrideNote }}</span>
+    </div>
   </li>
 </template>
 
@@ -116,14 +127,30 @@ const overrideNote = computed(() => {
   color: var(--muted);
 }
 
+/* 本次会话里被读取过：左侧一条高亮边 */
+.skill-card--used {
+  border-left: 3px solid var(--primary);
+  padding-left: 10px;
+}
+
+.skill-card__notes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.skill-card__used {
+  color: var(--primary);
+}
+
 .skill-card__error {
   color: var(--danger);
 }
 
 .skill-card__note {
-  display: inline-block;
-  margin-top: 6px;
-  font-size: 12px;
   color: var(--muted);
 }
 </style>

@@ -6,7 +6,7 @@
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 import logging
-from typing import Protocol
+from typing import Any, Protocol
 
 import openai
 from openai import AsyncOpenAI
@@ -40,7 +40,24 @@ class Finish:
     reason: str
 
 
-LlmEvent = TextDelta | ReasoningDelta | Usage | Finish
+@dataclass(frozen=True)
+class ToolCall:
+    """模型发起的一次工具调用。"""
+
+    id: str
+    name: str
+    # JSON 格式的参数字符串
+    arguments: str
+
+
+@dataclass(frozen=True)
+class ToolCalls:
+    """一次模型调用结束时，模型要求的全部工具调用。没有工具调用时不会产生这个事件。"""
+
+    calls: list[ToolCall]
+
+
+LlmEvent = TextDelta | ReasoningDelta | Usage | Finish | ToolCalls
 
 
 class LlmError(Exception):
@@ -53,7 +70,9 @@ class LlmError(Exception):
 
 
 class LlmClient(Protocol):
-    def stream(self, messages: list[dict[str, str]]) -> AsyncIterator[LlmEvent]: ...
+    def stream(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
+    ) -> AsyncIterator[LlmEvent]: ...
 
 
 logger = logging.getLogger(__name__)
@@ -131,10 +150,19 @@ class GlmClient:
             http_client=http_client,
         )
 
-    async def stream(self, messages: list[dict[str, str]]) -> AsyncIterator[LlmEvent]:
+    async def stream(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
+    ) -> AsyncIterator[LlmEvent]:
         extra_body = {} if self._thinking == "default" else {"thinking": {"type": self._thinking}}
         # max_tokens 为 None 时不传这个键，避免发出 "max_tokens": null
-        optional: dict[str, int] = {} if self._max_tokens is None else {"max_tokens": self._max_tokens}
+        optional: dict[str, Any] = {} if self._max_tokens is None else {"max_tokens": self._max_tokens}
+        if tools:
+            optional["tools"] = tools
+        # 同一次工具调用的 id、name、arguments 可能分在多个数据块里，按 index 拼接。
+        # 用 index 排序而不是按出现的先后：模型可能先发出 index 大的调用
+        pending: dict[int, dict[str, str]] = {}
+        # 没有 index 的模型用 id 区分；这类调用按出现顺序排在有 index 的之后
+        unindexed: list[dict[str, str]] = []
         try:
             stream = await self._client.chat.completions.create(
                 model=self._model,
@@ -162,8 +190,34 @@ class GlmClient:
                             yield ReasoningDelta(reasoning)
                         if choice.delta.content:
                             yield TextDelta(choice.delta.content)
+                        for item in choice.delta.tool_calls or ():
+                            if item.index is not None:
+                                slot = pending.setdefault(item.index, {"id": "", "name": "", "arguments": ""})
+                            elif item.id and any(slot["id"] == item.id for slot in unindexed):
+                                slot = next(slot for slot in unindexed if slot["id"] == item.id)
+                            else:
+                                slot = {"id": "", "name": "", "arguments": ""}
+                                unindexed.append(slot)
+                            if item.id:
+                                slot["id"] = item.id
+                            if item.function:
+                                slot["name"] += item.function.name or ""
+                                slot["arguments"] += item.function.arguments or ""
                         if choice.finish_reason:
                             yield Finish(choice.finish_reason)
+            assembled = [pending[key] for key in sorted(pending)] + unindexed
+            if assembled:
+                # 模型没有给 id 时自己生成一个，回传工具结果时要用它对应
+                yield ToolCalls(
+                    [
+                        ToolCall(
+                            id=slot["id"] or f"call_{position}",
+                            name=slot["name"],
+                            arguments=slot["arguments"],
+                        )
+                        for position, slot in enumerate(assembled)
+                    ]
+                )
         except openai.APIError as exc:
             error = _translate_error(exc)
             # request_id 可以用在智谱开放平台后台排查问题
